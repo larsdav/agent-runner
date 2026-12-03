@@ -1,0 +1,213 @@
+// One sandbox per issue: a Durable Object with a Container. It clones the repository, runs Claude Code on the request in
+// the background, then pushes the branch and opens the pull request, driven by its alarm (queued, running, done).
+// Based on Cloudflare's coding-agent runner (cloudflare/sandbox-sdk examples/coding-agents/runner).
+import { DurableObject } from 'cloudflare:workers';
+import { Files, SandboxFileError } from '@cloudflare/sandbox';
+import type { Env } from './env.ts';
+import type { Trigger } from './github.ts';
+import { comment, gh, repoToken } from './githubapi.ts';
+import { limits } from './limits.ts';
+import { buildPrompt, prBody, readOutcome, say, type Outcome } from './words.ts';
+
+const REPO = '/workspace/repo';
+const TASK = '/workspace/task'; // outside the repository, so the agent's log is never committed
+const EVENTS = `${TASK}/events.jsonl`, STDERR = `${TASK}/stderr.log`, EXIT = `${TASK}/exit-code`, PID = `${TASK}/pid`;
+const CHECK_EVERY_MS = 60_000; // a running process does not keep a Container awake; requests do
+const INACTIVITY_MS = 30 * 60_000;
+const CA = '/etc/cloudflare/certs/cloudflare-containers-ca.crt';
+// exec() does not inherit start()'s environment: every command gets these.
+const BASE_ENV = {
+  PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', HOME: '/root',
+  NODE_EXTRA_CA_CERTS: CA, GIT_SSL_CAINFO: CA, CURL_CA_BUNDLE: CA, SSL_CERT_FILE: CA,
+  GIT_TERMINAL_PROMPT: '0', npm_config_audit: 'false', npm_config_fund: 'false', npm_config_update_notifier: 'false',
+};
+// The agent's output goes to files, so it keeps running after the request that started it has ended.
+const TASK_SCRIPT = `"$@" >${EVENTS} 2>${STDERR}
+printf '%s\\n' "$?" >${EXIT}.tmp && mv ${EXIT}.tmp ${EXIT}`;
+
+export interface Job {
+  name: string; trigger: Trigger; branch: string; onPull: boolean;
+  phase: 'queued' | 'running' | 'done';
+  queuedAt: number; startedAt?: number; endedAt?: number; baseSha?: string; checked?: boolean; ended?: string;
+}
+interface Run { exitCode: number; stdout: string; stderr: string }
+const tail = (s: string, n = 3000) => (s.length > n ? '…' + s.slice(-n) : s);
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export class AgentSandbox extends DurableObject<Env> {
+  readonly #container: Container;
+  readonly #files: Files;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    if (!ctx.container) throw new Error('Container attachment is unavailable');
+    this.#container = ctx.container;
+    this.#files = new Files(this.#container);
+    // each instance sets its own timeout; it is not inherited
+    if (this.#container.running) void ctx.blockConcurrencyWhile(() => this.#container.setInactivityTimeout(INACTIVITY_MS));
+  }
+
+  /** Queues a run, unless one is already going here. The alarm does the work, so the webhook is answered at once. */
+  async begin(job: Omit<Job, 'phase' | 'queuedAt'>): Promise<'queued' | 'busy'> {
+    const cur = this.#job();
+    const stale = (limits(this.env).runMinutes + 30) * 60_000; // a run that never reported back stops blocking the next
+    if (cur && cur.phase !== 'done' && Date.now() - (cur.startedAt ?? cur.queuedAt) < stale) return 'busy';
+    this.#save({ ...job, phase: 'queued', queuedAt: Date.now() });
+    await this.ctx.storage.setAlarm(Date.now());
+    return 'queued';
+  }
+
+  /** The last run here, for the logs. */
+  last(): Job | undefined { return this.#job(); }
+
+  async alarm(): Promise<void> {
+    const job = this.#job();
+    if (!job || job.phase === 'done') return;
+    try {
+      if (job.phase === 'queued') await this.#prepare(job);
+      else await this.#watch(job);
+    } catch (e) {
+      // logged by phase and message only: never a token, the issue or the agent's output
+      console.error({ event: 'run.failed', sandbox: job.name, phase: job.phase, error: message(e) });
+      await this.#end(job, say.failed(`The runner failed while ${job.phase === 'queued' ? 'setting up' : 'finishing'}: ${message(e)}`, null));
+    }
+  }
+
+  // ---- queued: a fresh container, the clone, the branch, then Claude Code in the background ----
+
+  async #prepare(job: Job): Promise<void> {
+    const t = job.trigger, lim = limits(this.env);
+    const anthropic = await this.env.AI.gateway(this.env.AI_GATEWAY_ID).getUrl('anthropic');
+    const gateway = anthropic.replace(/\/anthropic\/?$/, '');
+    if (this.#container.running) await this.#container.destroy(); // never reuse a disk from an earlier run
+    this.#container.start({ image: this.#container.images.sandbox, instance: 'standard-1', enableInternet: false, labels: { sandbox: job.name } });
+    const outbound = this.ctx.exports.Outbound({ props: { repo: t.fullName, branch: job.branch, installationId: t.installationId, gateway } });
+    // intercepts last for this container's life, so they are installed on each start
+    await this.#container.interceptAllOutboundHttp(outbound);
+    await this.#container.interceptOutboundHttps('*', outbound);
+    await this.#container.setInactivityTimeout(INACTIVITY_MS);
+
+    await this.#must(['git', 'clone', '--no-tags', '--', `https://github.com/${t.fullName}.git`, REPO], '/workspace', 'git clone');
+    // the run's branch: carry on with it when it exists (a second request, or its pull request), else start it
+    const exists = (await this.#run(['git', 'ls-remote', '--exit-code', '--heads', 'origin', job.branch])).exitCode === 0;
+    if (!exists && job.onPull) throw new Error(`the branch ${job.branch} is gone`);
+    await this.#must(exists ? ['git', 'checkout', '-B', job.branch, `origin/${job.branch}`] : ['git', 'checkout', '-b', job.branch], REPO, 'git checkout');
+    job.baseSha = (await this.#must(['git', 'rev-parse', 'HEAD'], REPO, 'git rev-parse')).stdout.trim();
+    await this.#must(['git', 'config', 'user.name', this.env.GIT_NAME || 'agent-runner'], REPO, 'git config');
+    await this.#must(['git', 'config', 'user.email', this.env.GIT_EMAIL || 'agent-runner@users.noreply.github.com'], REPO, 'git config');
+    // the factory's hooks: commits are checked against frozen files, and a push runs .agents/check.sh first
+    job.checked = (await this.#run(['/bin/sh', '-c', 'test -d .agents/git-hooks && test -f .agents/check.sh'])).exitCode === 0;
+    if (job.checked) await this.#must(['git', 'config', 'core.hooksPath', '.agents/git-hooks'], REPO, 'git config');
+
+    await this.#files.remove(TASK, { recursive: true, force: true });
+    await this.#files.mkdir(TASK);
+    const argv = ['claude', '--print', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions',
+      '--no-session-persistence', '--model', this.env.MODEL, '--max-budget-usd', lim.usdPerRun, '--', buildPrompt(t, job.branch, job.onPull)];
+    const task = await this.#container.exec(['/bin/sh', '-c', TASK_SCRIPT, 'agent', ...argv], {
+      cwd: REPO, stdout: 'ignore', stderr: 'ignore',
+      env: {
+        ...BASE_ENV,
+        ANTHROPIC_BASE_URL: anthropic,
+        ANTHROPIC_API_KEY: 'provided-by-worker', // Claude Code wants one to start; src/outbound.ts drops it
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        IS_SANDBOX: '1', // the container runs as root, where skipping permissions needs this
+      },
+    });
+    await this.#files.writeFile(PID, String(task.pid));
+    this.#save({ ...job, phase: 'running', startedAt: Date.now() });
+    await this.ctx.storage.setAlarm(Date.now() + CHECK_EVERY_MS);
+    console.log({ event: 'run.started', sandbox: job.name });
+  }
+
+  // ---- running: checked each minute until it ends or runs out of time ----
+
+  async #watch(job: Job): Promise<void> {
+    if (!this.#container.running) return this.#end(job, say.failed('The sandbox stopped before Claude Code finished.', null));
+    const exit = await this.#exitCode();
+    if (exit == null) {
+      const alive = (await this.#run(['/bin/sh', '-c', 'kill -0 "$(cat "$1")"', 'probe', PID], '/')).exitCode === 0;
+      const late = alive ? null : await this.#exitCode(); // it can finish between the two reads
+      if (alive) {
+        const minutes = limits(this.env).runMinutes;
+        if (Date.now() - (job.startedAt ?? 0) > minutes * 60_000) return this.#end(job, say.failed(`Stopped after ${minutes} minutes, the limit for one run (RUN_MINUTES).`, null));
+        await this.ctx.storage.setAlarm(Date.now() + CHECK_EVERY_MS);
+        return;
+      }
+      if (late == null) return this.#end(job, say.failed('Claude Code stopped without saying how it ended.', null));
+      return this.#deliver(job, await this.#outcome(late));
+    }
+    return this.#deliver(job, await this.#outcome(exit));
+  }
+
+  async #outcome(exitCode: number): Promise<Outcome> {
+    // only the end of each file: the event log holds every tool's output and can be large
+    const events = (await this.#run(['tail', '-n', '20', EVENTS], '/')).stdout;
+    const stderr = (await this.#run(['tail', '-c', '4000', STDERR], '/')).stdout;
+    return readOutcome(events, exitCode, stderr);
+  }
+
+  // ---- done: commit what was left, push the branch, open or update the pull request, report, clean up ----
+
+  async #deliver(job: Job, out: Outcome): Promise<void> {
+    const t = job.trigger;
+    if (!out.ok) return this.#end(job, say.failed(out.error, out.costUsd));
+    if ((await this.#must(['git', 'status', '--porcelain'], REPO, 'git status')).stdout.trim()) {
+      await this.#must(['git', 'add', '-A'], REPO, 'git add');
+      const c = await this.#run(['git', 'commit', '-m', `Changes the agent left uncommitted (#${t.number})`]);
+      if (c.exitCode !== 0) return this.#end(job, say.pushRefused(c.stderr + c.stdout, out.costUsd));
+    }
+    const log = await this.#must(['git', 'log', '--reverse', '--format=%s', `${job.baseSha}..HEAD`], REPO, 'git log');
+    const commits = log.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+    if (!commits.length) return this.#end(job, say.noChanges(out.summary, out.costUsd));
+    // the pre-push hook runs .agents/check.sh; src/outbound.ts lets the push write only this branch
+    const push = await this.#run(['git', 'push', 'origin', `HEAD:refs/heads/${job.branch}`]);
+    if (push.exitCode !== 0) return this.#end(job, say.pushRefused(push.stderr + push.stdout, out.costUsd));
+
+    const token = await repoToken(this.env, t.installationId, t.fullName, 'worker');
+    if (job.onPull) return this.#end(job, say.pushed(commits.length, job.branch, out.summary, out.costUsd));
+    const open = await gh<{ html_url: string; number: number }[]>(token, 'GET', `/repos/${t.fullName}/pulls?state=open&head=${encodeURIComponent(`${t.owner}:${job.branch}`)}`);
+    if (open.length) {
+      await comment(token, t.fullName, open[0].number, say.pushed(commits.length, job.branch, out.summary, out.costUsd));
+      return this.#end(job, `Pushed to ${open[0].html_url}.`);
+    }
+    const pr = await gh<{ html_url: string }>(token, 'POST', `/repos/${t.fullName}/pulls`, {
+      title: commits[0].slice(0, 200), head: job.branch, base: t.defaultBranch, body: prBody(t, out.summary, commits, out.costUsd, !!job.checked),
+    });
+    return this.#end(job, say.opened(pr.html_url, out.costUsd));
+  }
+
+  /** Says how it went on the issue (when there is something to say), then stops the container: billing stops with it. */
+  async #end(job: Job, text: string | null): Promise<void> {
+    if (text) {
+      try {
+        const token = await repoToken(this.env, job.trigger.installationId, job.trigger.fullName, 'worker');
+        await comment(token, job.trigger.fullName, job.trigger.number, text);
+      } catch (e) { console.error({ event: 'run.report_failed', sandbox: job.name, error: message(e) }); }
+    }
+    this.#save({ ...job, phase: 'done', endedAt: Date.now(), ended: text ? text.split('\n')[0].slice(0, 200) : 'reported' });
+    await this.ctx.storage.deleteAlarm();
+    if (this.#container.running) await this.#container.destroy().catch(() => {});
+    console.log({ event: 'run.ended', sandbox: job.name });
+  }
+
+  // ---- plumbing ----
+
+  #job(): Job | undefined { return this.ctx.storage.kv.get<Job>('job'); }
+  #save(job: Job): void { this.ctx.storage.kv.put('job', job); }
+
+  async #exitCode(): Promise<number | null> {
+    try { return Number.parseInt(await (await this.#files.readFile(EXIT)).text(), 10); }
+    catch (e) { if (SandboxFileError.is(e) && e.code === 'ENOENT') return null; throw e; }
+  }
+
+  async #run(cmd: string[], cwd = REPO): Promise<Run> {
+    const out = await (await this.#container.exec(cmd, { cwd, env: BASE_ENV })).output();
+    const dec = new TextDecoder();
+    return { exitCode: out.exitCode, stdout: dec.decode(out.stdout), stderr: dec.decode(out.stderr) };
+  }
+  async #must(cmd: string[], cwd: string, what: string): Promise<Run> {
+    const r = await this.#run(cmd, cwd);
+    if (r.exitCode !== 0) throw new Error(`${what} failed: ${tail(r.stderr.trim(), 800)}`);
+    return r;
+  }
+}

@@ -1,0 +1,19 @@
+# Runs .agents/check.sh (the same check agents run locally) on every pull request and push. Require it in branch
+# protection for the deploy branch, so nothing reaches production unchecked, whoever or whatever wrote it.
+name: check
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: hashFiles('package.json') != ''
+        with:
+          node-version: 22
+      - run: bash .agents/check.sh

@@ -1,0 +1,61 @@
+# Agent runner
+
+Runs Claude Code on David's GitHub repositories when he comments `/agent <what to do>` on an issue, and opens a pull
+request with the work. One Cloudflare Worker (TypeScript) with a Durable Object and a Container per issue; the model is
+reached through his AI Gateway with his own Anthropic key. `README.md` is the full reference and the setup steps.
+
+## Commands
+
+- `.agents/check.sh`: `npm test` (node:test, pure modules only, about a second) and `npm run typecheck` (tsc). No network.
+- One file: `node --experimental-strip-types --test test/egress.test.ts`
+- The container image: `docker build .` (needs Docker; not part of the check). Nothing here runs a real sandbox:
+  that only happens on Cloudflare.
+- Node 22.6+. TypeScript runs with type stripping: no enums, no parameter properties, imports end in `.ts`.
+
+## Layout
+
+- `src/index.ts`: the webhook (`POST /github/webhook`): signature, who may ask, the day's runs, then queues the run.
+- `src/sandbox.ts`: `AgentSandbox`, one per issue: the container, clone, Claude Code in the background, push, pull
+  request, report. Driven by its alarm. Adapted from Cloudflare's coding-agent runner.
+- `src/outbound.ts`: every request from the container; `src/egress.ts` decides what it may reach (pure).
+- `src/github.ts` (pure: signature, command, JWT, push refs), `src/githubapi.ts` (tokens and calls), `src/words.ts`
+  (prompt, outcome, every comment), `src/limits.ts`, `src/ledger.ts` (`RunLedger`: runs a day, deliveries seen).
+- `Dockerfile`: the sandbox image. `wrangler.jsonc`: vars, bindings, the container.
+
+## Rules
+
+- **Merging to `main` deploys** (Workers Builds). Never deploy, set secrets, or change the GitHub App yourself.
+- **The sandbox never holds a credential.** Tokens are added in `src/outbound.ts`, per request, only for what
+  `src/egress.ts` allows: the gateway, this one repository's git, read-only package downloads. Nothing else is
+  reachable. Keep it so; a change to either file comes with a test in `test/egress.test.ts` or `test/github.test.ts`.
+- **Narrowest tokens:** the sandbox's is `contents: write` on one repository; the Worker's own adds issues and pull
+  requests. Pushes are allowed only to the run's branch (`agent/...`), checked on the push itself. The runner never
+  merges, never labels for automerge, and never touches a protected branch.
+- **Only listed people and repositories** (`ALLOWED_USERS`, `ALLOWED_REPOS`) start anything; any other comment gets no
+  reply at all. Spending limits (`MAX_RUNS_PER_DAY`, `RUN_MINUTES`, `MAX_USD_PER_RUN`) stay.
+- Logs carry the sandbox name, phase and an error message only: never a token, the issue text or the agent's output.
+- `@cloudflare/sandbox` in `package.json` and the donor image tag in `Dockerfile` move together.
+- Logic goes in pure modules with a test; a behaviour change comes with a test that would have failed before it.
+- **Update `README.md` in the same change** when behaviour, a setting or a setup step changes.
+- No new dependencies without asking.
+
+## Style
+
+Dense TypeScript, a one-line comment at the top of each file saying what it is for, comments that say why. Commit
+subjects are one plain sentence about what changes for David.
+
+<!-- factory:start (managed by the factory: install.sh rewrites this block; edit the rest of the file freely) -->
+## How agents work here
+
+This applies to any coding agent, whatever the model or tool.
+
+- **Done means checked:** run `.agents/check.sh` before saying work is done. It must pass. Never weaken, skip or delete
+  a check to get a pass.
+- **Never** push to a branch in `.agents/protected-branches` (open a pull request), run a command
+  `.agents/blocked-commands` lists, or change a file `.agents/frozen-paths` freezes. Unsure about a command? Run
+  `.agents/bin/guard.sh cmd "<command>"`: exit 2 means no. These are deliberate; don't work around them.
+- **New clone:** run `git config core.hooksPath .agents/git-hooks` once, so commits and pushes are checked too.
+- **Procedures**, in `.agents/workflows/`: `spec.md` turns an idea into an issue; `work-issue.md` takes an issue to a
+  reviewed pull request; `review.md` is how to review a change you did not write; `retro.md` turns a mistake into a
+  rule, a check or a test. Follow them when asked to do those things, in any words.
+<!-- factory:end -->

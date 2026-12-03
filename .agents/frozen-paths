@@ -1,0 +1,2 @@
+# Globs relative to the repo root. A plain glob may be added but never changed once merged (migrations).
+# A glob with a leading "!" is generated and never edited or committed by hand.
