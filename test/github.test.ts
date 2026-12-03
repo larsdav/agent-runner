@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, generateKeyPairSync, createVerify } from 'node:crypto';
-import { appJwt, branchFor, deployBranch, listOf, parseCommand, prBranch, pushAllowed, pushedRefs, readTrigger, safeBranch, sandboxName, verifySignature } from '../src/github.ts';
+import { appJwt, branchFor, chooseBase, deployBranch, listOf, parseCommand, prBranch, pushAllowed, pushedRefs, readTrigger, safeBranch, sandboxName, verifySignature } from '../src/github.ts';
 
 const enc = new TextEncoder();
 
@@ -48,6 +48,8 @@ test('only a new /agent comment, by a listed person, on a listed repository, sta
   // the id counts, not the login: someone who takes over the name later is still not allowed
   assert.equal(why('issue_comment', payload({ comment: { ...payload().comment, user: { login: 'larsdav', id: 99, type: 'User' } } })), 'user not allowed');
   assert.equal(readTrigger('issue_comment', payload(), { ...allowed, users: listOf('larsdav') }).ok, true); // a login still works when listed
+  // an account whose login is the digits of an allowed id is not that account
+  assert.equal(why('issue_comment', payload({ comment: { ...payload().comment, user: { login: '17219135', id: 1, type: 'User' } } })), 'user not allowed');
   assert.equal(why('issue_comment', payload({ comment: { ...payload().comment, user: { login: 'larsdav', type: 'Bot' } } })), 'not a person');
   assert.equal(why('issue_comment', payload({ comment: { ...payload().comment, body: 'looks good' } })), 'no command');
   assert.equal(why('issue_comment', payload({ repository: { ...payload().repository, full_name: 'larsdav/budget' } })), 'repository not allowed');
@@ -83,6 +85,12 @@ test('the base is the factory\'s deploy branch when it names one', () => {
   assert.equal(deployBranch('# only comments\n'), null);
   assert.equal(deployBranch(null), null);
   assert.equal(deployBranch('--upload-pack=evil\n'), null);
+  const file = '# Branches nobody pushes to\nmain\nccr-5e05b020-ot79gg\n';
+  // larsdav/languages: GitHub's default is an older branch without the file; main has it and names itself
+  assert.equal(chooseBase('ccr-5e05b020-ot79gg', ['ccr-5e05b020-ot79gg', 'main'], { 'ccr-5e05b020-ot79gg': null, main: file }), 'main');
+  assert.equal(chooseBase('main', ['main', 'feature'], { main: file }), 'main');
+  assert.equal(chooseBase('trunk', ['trunk'], { trunk: null }), 'trunk'); // no file anywhere: GitHub's default
+  assert.equal(chooseBase('main', ['main'], { main: '# names a branch that is gone\nrelease\n' }), 'main');
 });
 
 test('the App JWT is signed with the PKCS #1 key GitHub hands out, and good for under 10 minutes', async () => {

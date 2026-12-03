@@ -48,6 +48,7 @@ test('no credential or gateway header the sandbox sets ever leaves', () => {
     authorization: 'Bearer stolen', 'x-api-key': 'placeholder', cookie: 'a=b', 'proxy-authorization': 'x',
     'cf-aig-authorization': 'Bearer other', 'cf-aig-custom-cost': '{"per_token_in":0}', 'cf-aig-skip-cache': 'true',
     'cf-access-client-secret': 's', 'content-type': 'application/json', 'anthropic-version': '2023-06-01',
+    'transfer-encoding': 'chunked', expect: '100-continue', connection: 'keep-alive',
   }));
   assert.deepEqual([...h.keys()].sort(), ['anthropic-version', 'content-type']);
 });

@@ -48,8 +48,10 @@ export function readTrigger(event: string | null, p: any, allowed: { repos: stri
   const fullName = String(repo.full_name ?? '');
   if (!allowed.repos.includes(fullName.toLowerCase())) return { ok: false, why: 'repository not allowed' };
   const user = String(c.user?.login ?? '');
-  // by account id (a login given up can be taken by someone else); a plain login is accepted too
-  if (!allowed.users.includes(String(c.user?.id)) && !allowed.users.includes(user.toLowerCase())) return { ok: false, why: 'user not allowed' };
+  // an entry of digits is an account id (a login given up can be taken by someone else), compared with the id only, so
+  // an account whose login is those digits does not pass; any other entry is a login
+  const ok = allowed.users.some((u) => (/^\d+$/.test(u) ? u === String(c.user?.id) : u === user.toLowerCase()));
+  if (!ok) return { ok: false, why: 'user not allowed' };
   const installationId = Number(p.installation?.id);
   if (!Number.isInteger(installationId) || installationId <= 0) return { ok: false, why: 'no installation' };
   if (issue.state !== 'open') return { ok: false, why: 'closed' };
@@ -87,6 +89,22 @@ export function prBranch(pr: { head?: { ref?: string; repo?: { full_name?: strin
 export function deployBranch(protectedBranches: string | null): string | null {
   const line = (protectedBranches ?? '').split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
   return line && /^[A-Za-z0-9._/-]{1,200}$/.test(line) && !line.includes('..') && !line.startsWith('-') ? line : null;
+}
+
+/** Branches whose .agents/protected-branches is read for the base: GitHub's default first, then the usual names. */
+export const baseCandidates = (defaultBranch: string) => [...new Set([defaultBranch, 'main', 'master'])];
+
+/**
+ * The branch a run starts from and its pull request goes into: the deploy branch the factory names, read from the first
+ * candidate branch that has the file and names a branch that exists. GitHub's default branch can be another, older one
+ * without the file (larsdav/languages), so it is not the only place looked. Else GitHub's default.
+ */
+export function chooseBase(defaultBranch: string, remotes: string[], fileOn: Record<string, string | null>): string {
+  for (const b of baseCandidates(defaultBranch)) {
+    const named = remotes.includes(b) ? deployBranch(fileOn[b] ?? null) : null;
+    if (named && remotes.includes(named)) return named;
+  }
+  return defaultBranch;
 }
 
 // ---- the App's sign-in token (a JWT signed with its private key, good for 10 minutes) ----

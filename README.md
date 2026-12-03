@@ -23,10 +23,12 @@ What happens:
 
 1. 👀 on your comment, then "Working on it in a sandbox, on `agent/issue-7`."
 2. A fresh container clones the repository and checks out `agent/issue-7`: it carries on with that branch if an
-   earlier run made it, else starts it from the deploy branch (the first line of `.agents/protected-branches`, which
-   can differ from GitHub's default branch; GitHub's default when there is none). It turns on the factory's git
-   hooks and runs Claude Code with the issue and your request.
-3. When Claude Code finishes, the runner commits anything left uncommitted and pushes the branch. The factory's
+   earlier run made it, else starts it from the deploy branch: the first line of `.agents/protected-branches`, read
+   from GitHub's default branch, else from `main` or `master` (GitHub's default can be an older branch without the
+   file); GitHub's default when no such file names a branch that exists. It turns on the factory's git hooks and runs
+   Claude Code with the issue and your request.
+3. When Claude Code finishes, the runner commits anything left uncommitted and pushes the branch (in the background,
+   checked each half minute, given up after 20 minutes). The factory's
    pre-push hook runs `.agents/check.sh` first: if it fails, nothing is pushed and the comment says why.
 4. It opens a pull request into the deploy branch ("Closes #7", the agent's summary, its commits, the model cost) and
    comments the link on the issue. A second `/agent` on the same issue adds commits to the same pull request. If the

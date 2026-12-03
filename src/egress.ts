@@ -56,13 +56,15 @@ export function cleanHeaders(h: Headers): Headers {
   const out = new Headers();
   for (const [k, v] of h) {
     if (/^(authorization|proxy-authorization|cookie|x-api-key|cf-aig-.*|cf-access-.*)$/i.test(k)) continue;
+    // hop-by-hop: they describe the sandbox's connection, not this request, and fetch frames the body itself
+    if (/^(transfer-encoding|expect|connection|keep-alive|upgrade|te|trailer|proxy-connection)$/i.test(k)) continue;
     out.append(k, v);
   }
   return out;
 }
 
 /** A push is read whole to check its branches before it is sent on; a larger one is refused with a reason. */
-export const MAX_PUSH_BYTES = 100 * 1024 * 1024;
+export const MAX_PUSH_BYTES = 50 * 1024 * 1024; // well inside an isolate's 128 MB, which other requests share
 
 export interface OutboundDeps {
   rules: EgressRules;
@@ -96,12 +98,12 @@ export async function handleOutbound(request: Request, d: OutboundDeps): Promise
       return send({ body: request.body });
     case 'git-push': {
       if (request.headers.get('content-encoding')) return refuse('a compressed push is not accepted');
-      if (Number(request.headers.get('content-length') ?? 0) > MAX_PUSH_BYTES) return refuse('the push is too large for the runner (100 MB)');
+      if (Number(request.headers.get('content-length') ?? 0) > MAX_PUSH_BYTES) return refuse('the push is too large for the runner (50 MB)');
       const body = new Uint8Array(await request.arrayBuffer());
-      if (body.byteLength > MAX_PUSH_BYTES) return refuse('the push is too large for the runner (100 MB)');
+      if (body.byteLength > MAX_PUSH_BYTES) return refuse('the push is too large for the runner (50 MB)');
       if (!pushAllowed(body, d.branch)) return refuse(`pushes go only to ${d.branch}`);
       // sent whole, so git's chunked framing and 100-continue do not apply
-      for (const k of ['transfer-encoding', 'expect', 'content-length']) headers.delete(k);
+      headers.delete('content-length');
       headers.set('authorization', await d.gitAuth());
       return send({ body });
     }
