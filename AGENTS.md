@@ -14,19 +14,21 @@ reached through his AI Gateway with his own Anthropic key. `README.md` is the fu
 
 ## Layout
 
-- `src/index.ts`: the webhook (`POST /github/webhook`): signature, who may ask, the day's runs, then queues the run.
-- `src/sandbox.ts`: `AgentSandbox`, one per issue: the container, clone, Claude Code in the background, push, pull
+- `src/index.ts`: the webhook (`POST /github/webhook`): signature and who may ask. `src/start.ts`: 👀, the pull request
+  check, the day's runs, then the run is queued in its branch's sandbox.
+- `src/sandbox.ts`: `AgentSandbox`, one per branch: the container, clone, Claude Code in the background, push, pull
   request, report. Driven by its alarm. Adapted from Cloudflare's coding-agent runner.
-- `src/outbound.ts`: every request from the container; `src/egress.ts` decides what it may reach (pure).
+- `src/outbound.ts`: every request from the container, handed to `handleOutbound` in `src/egress.ts`, which decides
+  what it may reach and adds the one credential that goes with it (tested with a stub network).
 - `src/github.ts` (pure: signature, command, JWT, push refs), `src/githubapi.ts` (tokens and calls), `src/words.ts`
-  (prompt, outcome, every comment), `src/limits.ts`, `src/ledger.ts` (`RunLedger`: runs a day, deliveries seen).
+  (prompt, outcome, every comment), `src/limits.ts` (limits and the ledger's rules), `src/ledger.ts` (`RunLedger`).
 - `Dockerfile`: the sandbox image. `wrangler.jsonc`: vars, bindings, the container.
 
 ## Rules
 
 - **Merging to `main` deploys** (Workers Builds). Never deploy, set secrets, or change the GitHub App yourself.
-- **The sandbox never holds a credential.** Tokens are added in `src/outbound.ts`, per request, only for what
-  `src/egress.ts` allows: the gateway, this one repository's git, read-only package downloads. Nothing else is
+- **The sandbox never holds a credential.** Tokens are added by `handleOutbound`, per request, only for what
+  `src/egress.ts` allows: Anthropic through the gateway, this one repository's git, read-only package downloads. Nothing else is
   reachable. Keep it so; a change to either file comes with a test in `test/egress.test.ts` or `test/github.test.ts`.
 - **Narrowest tokens:** the sandbox's is `contents: write` on one repository; the Worker's own adds issues and pull
   requests. Pushes are allowed only to the run's branch (`agent/...`), checked on the push itself. The runner never

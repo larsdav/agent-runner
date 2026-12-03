@@ -19,3 +19,36 @@ export const limits = (env: { MAX_RUNS_PER_DAY?: string; RUN_MINUTES?: string; M
   runMinutes: intVar(env.RUN_MINUTES, 45, 5, 300),
   usdPerRun: usdVar(env.MAX_USD_PER_RUN, 10),
 });
+
+// ---- the ledger's rules (src/ledger.ts keeps them in one Durable Object's storage) ----
+
+/** The part of a Durable Object's synchronous storage the ledger uses. */
+export interface Kv {
+  get<T = unknown>(key: string): T | undefined; put<T>(key: string, value: T): void; delete(key: string): boolean;
+  list<T = unknown>(o?: { prefix?: string }): Iterable<[string, T]>;
+}
+const SEEN_DAYS = 3;
+
+/** False when GitHub sent this delivery before (it redelivers on a slow answer). Forgets what is older than 3 days. */
+export function firstTime(kv: Kv, delivery: string, day: string): boolean {
+  if (!delivery) return true;
+  if (kv.get(`seen:${delivery}`) !== undefined) return false;
+  kv.put(`seen:${delivery}`, day);
+  const cutoff = new Date(Date.parse(day) - SEEN_DAYS * 86_400_000).toISOString().slice(0, 10);
+  const old = [...kv.list<string>({ prefix: 'seen:' })].filter(([, v]) => v < cutoff).map(([k]) => k)
+    .concat([...kv.list({ prefix: 'runs:' })].filter(([k]) => k.slice(5) < cutoff).map(([k]) => k));
+  for (const k of old) kv.delete(k); // collected first: no deleting under a running list
+  return true;
+}
+/** Takes one of the day's runs; false when they are all used. */
+export function take(kv: Kv, day: string, max: number): boolean {
+  const n = Number(kv.get(`runs:${day}`) ?? 0);
+  if (n >= max) return false;
+  kv.put(`runs:${day}`, n + 1);
+  return true;
+}
+/** Gives a run back when it never started. */
+export function giveBack(kv: Kv, day: string): void {
+  const n = Number(kv.get(`runs:${day}`) ?? 0);
+  if (n > 0) kv.put(`runs:${day}`, n - 1);
+}

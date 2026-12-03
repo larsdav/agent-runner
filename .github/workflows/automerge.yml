@@ -46,7 +46,7 @@ jobs:
       # the CI workflows that must have run and passed on the commit, one per line (the same as `workflows:` above)
       CI_NAMES: |
         check
-      HOLD_PATHS: '(^|/)migrations?/|(^|/)schema\.sql$|(^|/)wrangler[^/]*\.(toml|json|jsonc)$|(^|/)package(-lock)?\.json$|(^|/)(pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)$|(^|/)\.dev\.vars|(^|/)\.env|deploy[^/]*$|^\.agents/|^\.claude/|^\.github/|^(agents|claude)\.md$|(^|/)Dockerfile$|^src/(egress|outbound|github|githubapi)\.ts$'
+      HOLD_PATHS: '(^|/)migrations?/|(^|/)schema\.sql$|(^|/)wrangler[^/]*\.(toml|json|jsonc)$|(^|/)package(-lock)?\.json$|(^|/)(pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)$|(^|/)\.dev\.vars|(^|/)\.env|deploy[^/]*$|^\.agents/|^\.claude/|^\.github/|^(agents|claude)\.md$|(^|/)Dockerfile$|^src/(egress|outbound|github|githubapi|sandbox|index|start|limits|ledger)\.ts$'
     steps:
       - name: Merge when everything passed
         run: |

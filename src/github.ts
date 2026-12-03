@@ -48,7 +48,8 @@ export function readTrigger(event: string | null, p: any, allowed: { repos: stri
   const fullName = String(repo.full_name ?? '');
   if (!allowed.repos.includes(fullName.toLowerCase())) return { ok: false, why: 'repository not allowed' };
   const user = String(c.user?.login ?? '');
-  if (!allowed.users.includes(user.toLowerCase())) return { ok: false, why: 'user not allowed' };
+  // by account id (a login given up can be taken by someone else); a plain login is accepted too
+  if (!allowed.users.includes(String(c.user?.id)) && !allowed.users.includes(user.toLowerCase())) return { ok: false, why: 'user not allowed' };
   const installationId = Number(p.installation?.id);
   if (!Number.isInteger(installationId) || installationId <= 0) return { ok: false, why: 'no installation' };
   if (issue.state !== 'open') return { ok: false, why: 'closed' };
@@ -66,11 +67,26 @@ export const branchFor = (issue: number) => `${BRANCH_PREFIX}issue-${issue}`;
 /** A branch name safe to pass to git as one argument: the runner's prefix, then plain characters. */
 export const safeBranch = (b: string) => b.startsWith(BRANCH_PREFIX) && /^[A-Za-z0-9._/-]{1,200}$/.test(b) && !b.includes('..') && !b.endsWith('/') && !b.endsWith('.lock');
 
-/** One sandbox per issue or pull request: a Durable Object name of 1 to 63 lower-case letters, digits and hyphens. */
-export function sandboxName(fullName: string, number: number): string {
-  const tail = `-${number}`;
+/**
+ * One sandbox per branch, so an issue and its pull request (same branch) never run at once: a Durable Object name of 1
+ * to 63 lower-case letters, digits and hyphens, e.g. "larsdav-home-issue-7".
+ */
+export function sandboxName(fullName: string, branch: string): string {
+  const tail = '-' + (branch.startsWith(BRANCH_PREFIX) ? branch.slice(BRANCH_PREFIX.length) : branch).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
   const head = fullName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63 - tail.length);
   return (head || 'repo') + tail;
+}
+
+/** The branch to work on for a comment on a pull request: only one of the runner's own (this repository, an agent/ branch). */
+export function prBranch(pr: { head?: { ref?: string; repo?: { full_name?: string } | null } }, fullName: string): string | null {
+  const ref = pr.head?.ref ?? '';
+  return pr.head?.repo?.full_name?.toLowerCase() === fullName.toLowerCase() && safeBranch(ref) ? ref : null;
+}
+
+/** The deploy branch the factory names: the first line of .agents/protected-branches that is not a comment. */
+export function deployBranch(protectedBranches: string | null): string | null {
+  const line = (protectedBranches ?? '').split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
+  return line && /^[A-Za-z0-9._/-]{1,200}$/.test(line) && !line.includes('..') && !line.startsWith('-') ? line : null;
 }
 
 // ---- the App's sign-in token (a JWT signed with its private key, good for 10 minutes) ----
@@ -130,3 +146,9 @@ export function pushedRefs(body: Uint8Array): string[] | null {
     refs.push(m[1]);
   }
 }
+
+/** A push may write only the run's own branch (or be git's empty probe); anything else is refused before GitHub sees it. */
+export const pushAllowed = (body: Uint8Array, branch: string) => {
+  const refs = pushedRefs(body);
+  return !!refs && refs.every((r) => r === `refs/heads/${branch}`);
+};

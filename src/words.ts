@@ -57,6 +57,7 @@ export const say = {
   failed: (error: string, usd: number | null) => `The run did not finish, and nothing was pushed.${cost(usd)}\n\n${fence(error)}` + FOOTER,
   noChanges: (summary: string, usd: number | null) => `Done, with no changes to the code.${cost(usd)}\n\n${summary || '(no summary)'}` + FOOTER,
   pushRefused: (output: string, usd: number | null) => `The work is done but the push was refused (usually because \`.agents/check.sh\` failed), so nothing was pushed.${cost(usd)}\n\n${fence(output)}` + FOOTER,
+  prFailed: (branch: string, error: string, usd: number | null) => `Pushed to \`${branch}\`, but opening the pull request failed.${cost(usd)} Open it from the branch, or comment \`/agent\` again.\n\n${fence(error)}` + FOOTER,
   opened: (url: string, usd: number | null) => `Opened ${url}.${cost(usd)} Nothing is merged: that is yours to do.` + FOOTER,
   pushed: (n: number, branch: string, summary: string, usd: number | null) =>
     `Pushed ${n} commit${n === 1 ? '' : 's'} to \`${branch}\`.${cost(usd)}\n\n${summary || '(no summary)'}` + FOOTER,
@@ -75,8 +76,8 @@ export function prBody(t: Trigger, summary: string, commits: string[], usd: numb
     '',
     '## Checked',
     checked
-      ? 'The factory\'s pre-push hook ran `.agents/check.sh` and it passed before this was pushed. No independent review yet: review it before merging.'
-      : 'This repository has no `.agents/check.sh`, so nothing checked it before the push. No independent review yet: review it before merging.',
+      ? '`.agents/check.sh` passed in the sandbox (the factory\'s pre-push hook, set again by the runner just before the push). The agent could change files there, so CI\'s `check` on this pull request is the one to trust. No independent review yet.'
+      : 'This repository has no `.agents/check.sh`, so nothing checked it before the push: CI on this pull request is the only check. No independent review yet.',
     '',
     '## Notes',
     `Requested in ${t.commentUrl}.${cost(usd)}`,

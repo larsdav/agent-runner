@@ -22,19 +22,22 @@ works the issue as written. Text after `/agent` (same line or below) is the requ
 What happens:
 
 1. 👀 on your comment, then "Working on it in a sandbox, on `agent/issue-7`."
-2. A fresh container clones the repository, checks out `agent/issue-7` (or carries on with it, if an earlier run made
-   it), turns on the factory's git hooks, and runs Claude Code with the issue and your request.
+2. A fresh container clones the repository and checks out `agent/issue-7`: it carries on with that branch if an
+   earlier run made it, else starts it from the deploy branch (the first line of `.agents/protected-branches`, which
+   can differ from GitHub's default branch; GitHub's default when there is none). It turns on the factory's git
+   hooks and runs Claude Code with the issue and your request.
 3. When Claude Code finishes, the runner commits anything left uncommitted and pushes the branch. The factory's
    pre-push hook runs `.agents/check.sh` first: if it fails, nothing is pushed and the comment says why.
-4. It opens a pull request ("Closes #7", the agent's summary, its commits, the model cost) and comments the link on
-   the issue. A second `/agent` on the same issue adds commits to the same pull request.
+4. It opens a pull request into the deploy branch ("Closes #7", the agent's summary, its commits, the model cost) and
+   comments the link on the issue. A second `/agent` on the same issue adds commits to the same pull request. If the
+   push worked but opening the pull request did not, the comment says so: the branch is there.
 5. The container is destroyed, so it stops costing anything.
 
 On one of its own pull requests (a branch starting `agent/`), `/agent <what to change>` works on that branch, for
 example after a review: `/agent Address the review comments.` It refuses any other pull request.
 
-Anything else (another person, another repository, an edited comment, a comment without `/agent`) is ignored with no
-reply, so nobody else can make it write anything.
+Anything else (another person, another repository, a closed issue, an edited comment, a comment without `/agent`) is
+ignored with no reply, so nobody else can make it write anything.
 
 ### Limits
 
@@ -42,12 +45,14 @@ reply, so nobody else can make it write anything.
 | --- | --- | --- |
 | `MAX_RUNS_PER_DAY` | 10 | Runs a day (Chicago time). Past it: "That's all 10 runs for today." |
 | `RUN_MINUTES` | 45 | A run still going after this is stopped and reported; nothing is pushed. |
-| `MAX_USD_PER_RUN` | 10 | Claude Code's own `--max-budget-usd`: it stops when the model spend reaches this. |
+| `MAX_USD_PER_RUN` | 10 | Claude Code's own `--max-budget-usd`: it stops its work when its model spend reaches this. It is not a wall: anything else in the sandbox can still call the model until `RUN_MINUTES` is up, so the spend limit in step 2 below is the real cap. |
 | `MODEL` | `claude-opus-5-5` | The model. `claude-sonnet-5-5` costs less. |
-| `ALLOWED_REPOS`, `ALLOWED_USERS` | `larsdav/home`, `larsdav` | Comma-separated. A repository also needs the App installed on it. |
+| `ALLOWED_REPOS` | `larsdav/home` | Comma-separated `owner/name`. A repository also needs the App installed on it. |
+| `ALLOWED_USERS` | `17219135` (larsdav) | Comma-separated GitHub account ids (a login also works, but a login someone gives up can be taken by someone else). |
 | `PUBLIC_HOSTS` | `registry.npmjs.org` | Hosts the sandbox may download from (GET only, no credentials). |
 
-One run at a time per issue; a second `/agent` while one is going gets "A run for this one is still going".
+One run at a time per branch (an issue and its pull request share one); a second `/agent` while one is going gets "A
+run for this one is still going".
 
 ### Cost
 
@@ -63,13 +68,16 @@ Safety comes from the walls around it, not from prompts:
 
 - **No credentials inside.** The container has no internet of its own: every HTTP and HTTPS request goes through
   `src/outbound.ts` in the Worker, which adds a credential per request and only where `src/egress.ts` allows:
-  - the model, only through your AI Gateway (the Worker adds the gateway token; the gateway adds your Anthropic key);
+  - Anthropic, only through your AI Gateway's Anthropic route (no other provider on the gateway; the Worker adds the
+    gateway token, takes out any `cf-aig-*` header the sandbox set, and the gateway adds your Anthropic key);
   - `github.com`, only git for the one repository of the run, with a token that can read and push code and nothing
     else (no issues, no pull requests, no settings, no other repository);
   - package downloads from `PUBLIC_HOSTS`, read only.
-  Everything else is refused with a 403.
-- **Pushes go only to the run's branch.** The Worker reads each push and refuses one that updates any other branch,
-  whatever git command the agent tries. Branch protection on `main` is a second wall (below).
+  Everything else is refused with a 403, and no redirect is followed with a credential attached.
+- **Pushes go only to the run's branch.** The Worker reads each push and refuses one that updates any other branch or
+  tag, whatever git command the agent tries. Branch protection on `main` is a second wall (below).
+- **Pushes cannot change `.github/workflows/`**: the App has no Workflows permission, so GitHub refuses such a push
+  (the comment shows it as a refused push). Change workflows yourself.
 - **The repository's own rules apply.** The factory's Claude Code hooks (`.claude/settings.json`: the guard on every
   command and edit, the gate at the end) and git hooks run in the sandbox as they do on your machine.
 - **Only the runner talks to GitHub's API**, with a separate token (code read, issues and pull requests write). It
@@ -107,8 +115,9 @@ Cloudflare dashboard, AI, **AI Gateway**, Create gateway, named `agent-runner` (
 
 - Settings: turn on **Authenticated Gateway** and create a token; keep it for step 3.
 - **Provider keys** (bring your own key): add your Anthropic API key for Anthropic. The Worker never sees it.
-- Optional: a rate limit on the gateway, and a monthly spend limit in the Anthropic console, as a backstop to
-  `MAX_USD_PER_RUN`.
+- **Required: a spend limit.** Set a monthly spend limit for the key in the Anthropic console, and a rate limit on
+  the gateway (Settings, Rate limiting, e.g. 60 requests a minute). `MAX_USD_PER_RUN` stops Claude Code itself, but a
+  run that goes wrong could call the model some other way until `RUN_MINUTES` is up; these are the caps that hold.
 
 ### 3. The Worker
 
@@ -145,14 +154,17 @@ The Worker's logs (Workers & Pages, agent-runner, Logs) show `run.started` and `
   or `GITHUB_APP_ID` is missing.
 - **"The runner failed while setting up: git clone failed"**: the App is not installed on that repository.
 - **"API Error: 401" from the model**: the gateway token or the Anthropic provider key is wrong or missing.
-- **"The push was refused"**: `.agents/check.sh` failed in the pre-push hook; the output is in the comment. Comment
-  `/agent` again with what to fix; the branch carries on.
+- **"The push was refused"**: usually `.agents/check.sh` failed in the pre-push hook, or the change touched
+  `.github/workflows/`; the output is in the comment. Comment `/agent` again with what to fix; the branch carries on.
+- **"Pushed to `agent/issue-7`, but opening the pull request failed"**: open it from the branch on GitHub, or comment
+  `/agent` again.
 
 ## Develop
 
-`npm install`, then `.agents/check.sh` (tests and type check). The tests cover the pure parts: the webhook signature,
-the command and who may give it, the App's JWT, tokens, the egress rules, what a push writes, the prompt and the
-reports. The container and Durable Object only run on Cloudflare; `docker build .` checks the image builds.
+`npm install`, then `.agents/check.sh` (tests and type check). The tests cover everything outside the Workers runtime:
+the webhook signature, the command and who may give it, the App's JWT, tokens, the egress rules and the credential
+each request leaves with (`handleOutbound` with a stub network), what a push may write, the ledger, what a request to
+work does before the sandbox (`start`), the prompt and the reports. The container and Durable Object only run on Cloudflare; `docker build .` checks the image builds.
 
 Built on Cloudflare's coding-agent runner (`cloudflare/sandbox-sdk`, `examples/coding-agents`), with the GitHub App,
 the push check, the run lifecycle and the reports added.

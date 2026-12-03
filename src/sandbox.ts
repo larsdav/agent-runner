@@ -4,7 +4,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { Files, SandboxFileError } from '@cloudflare/sandbox';
 import type { Env } from './env.ts';
-import type { Trigger } from './github.ts';
+import { deployBranch, type Trigger } from './github.ts';
 import { comment, gh, repoToken } from './githubapi.ts';
 import { limits } from './limits.ts';
 import { buildPrompt, prBody, readOutcome, say, type Outcome } from './words.ts';
@@ -28,8 +28,17 @@ printf '%s\\n' "$?" >${EXIT}.tmp && mv ${EXIT}.tmp ${EXIT}`;
 export interface Job {
   name: string; trigger: Trigger; branch: string; onPull: boolean;
   phase: 'queued' | 'running' | 'done';
-  queuedAt: number; startedAt?: number; endedAt?: number; baseSha?: string; checked?: boolean; ended?: string;
+  queuedAt: number; startedAt?: number; endedAt?: number;
+  /** The branch the work starts from and the pull request goes into: the factory's deploy branch, else GitHub's default. */
+  base?: string; baseSha?: string; checked?: boolean; pushed?: boolean; ended?: string;
 }
+/** A command that failed: `what` is logged, `detail` (its stderr) goes only to the issue comment. */
+class RunError extends Error {
+  readonly detail: string;
+  constructor(what: string, detail: string) { super(what); this.detail = detail; }
+}
+/** Setting up must be done well inside an alarm's 15 minutes; one still queued after this hung, and is reported. */
+const SETUP_MS = 20 * 60_000;
 interface Run { exitCode: number; stdout: string; stderr: string }
 const tail = (s: string, n = 3000) => (s.length > n ? '…' + s.slice(-n) : s);
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -64,12 +73,18 @@ export class AgentSandbox extends DurableObject<Env> {
     const job = this.#job();
     if (!job || job.phase === 'done') return;
     try {
+      // an alarm that ran out of time is tried again by the runtime; a setup that keeps hanging is given up here
+      if (job.phase === 'queued' && Date.now() - job.queuedAt > SETUP_MS) return this.#end(job, say.failed('Setting up the sandbox took too long.', null));
       if (job.phase === 'queued') await this.#prepare(job);
       else await this.#watch(job);
     } catch (e) {
-      // logged by phase and message only: never a token, the issue or the agent's output
+      // logged by phase and what failed only: never a token, the issue, git's output or the agent's
       console.error({ event: 'run.failed', sandbox: job.name, phase: job.phase, error: message(e) });
-      await this.#end(job, say.failed(`The runner failed while ${job.phase === 'queued' ? 'setting up' : 'finishing'}: ${message(e)}`, null));
+      const said = e instanceof RunError ? `${e.message}: ${e.detail}` : message(e);
+      const now = this.#job() ?? job;
+      await this.#end(now, now.pushed
+        ? say.prFailed(now.branch, said, null)
+        : say.failed(`The runner failed while ${now.phase === 'queued' ? 'setting up' : 'finishing'}: ${said}`, null));
     }
   }
 
@@ -88,10 +103,13 @@ export class AgentSandbox extends DurableObject<Env> {
     await this.#container.setInactivityTimeout(INACTIVITY_MS);
 
     await this.#must(['git', 'clone', '--no-tags', '--', `https://github.com/${t.fullName}.git`, REPO], '/workspace', 'git clone');
-    // the run's branch: carry on with it when it exists (a second request, or its pull request), else start it
-    const exists = (await this.#run(['git', 'ls-remote', '--exit-code', '--heads', 'origin', job.branch])).exitCode === 0;
-    if (!exists && job.onPull) throw new Error(`the branch ${job.branch} is gone`);
-    await this.#must(exists ? ['git', 'checkout', '-B', job.branch, `origin/${job.branch}`] : ['git', 'checkout', '-b', job.branch], REPO, 'git checkout');
+    // the base: the factory's deploy branch (GitHub's default branch can be another, older one), else the default
+    const named = deployBranch((await this.#run(['cat', '.agents/protected-branches'])).stdout);
+    job.base = named && (await this.#run(['git', 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${named}`])).exitCode === 0 ? named : t.defaultBranch;
+    // the run's branch: carry on with it when it exists (a second request, or its pull request), else start it from the base
+    const exists = (await this.#run(['git', 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${job.branch}`])).exitCode === 0;
+    if (!exists && job.onPull) throw new RunError(`the branch ${job.branch} is gone`, '');
+    await this.#must(['git', 'checkout', '-B', job.branch, `origin/${exists ? job.branch : job.base}`], REPO, 'git checkout');
     job.baseSha = (await this.#must(['git', 'rev-parse', 'HEAD'], REPO, 'git rev-parse')).stdout.trim();
     await this.#must(['git', 'config', 'user.name', this.env.GIT_NAME || 'agent-runner'], REPO, 'git config');
     await this.#must(['git', 'config', 'user.email', this.env.GIT_EMAIL || 'agent-runner@users.noreply.github.com'], REPO, 'git config');
@@ -149,6 +167,8 @@ export class AgentSandbox extends DurableObject<Env> {
   // ---- done: commit what was left, push the branch, open or update the pull request, report, clean up ----
 
   async #deliver(job: Job, out: Outcome): Promise<void> {
+    // an alarm cut off after the push is tried again: say what is known rather than pushing twice
+    if (job.pushed) return this.#end(job, `Pushed to \`${job.branch}\`; the runner stopped before it could say more. Look for its pull request.`);
     const t = job.trigger;
     if (!out.ok) return this.#end(job, say.failed(out.error, out.costUsd));
     if ((await this.#must(['git', 'status', '--porcelain'], REPO, 'git status')).stdout.trim()) {
@@ -159,21 +179,30 @@ export class AgentSandbox extends DurableObject<Env> {
     const log = await this.#must(['git', 'log', '--reverse', '--format=%s', `${job.baseSha}..HEAD`], REPO, 'git log');
     const commits = log.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
     if (!commits.length) return this.#end(job, say.noChanges(out.summary, out.costUsd));
-    // the pre-push hook runs .agents/check.sh; src/outbound.ts lets the push write only this branch
+    // the pre-push hook runs .agents/check.sh: set again here, since the agent could have turned it off
+    if (job.checked) await this.#must(['git', 'config', 'core.hooksPath', '.agents/git-hooks'], REPO, 'git config');
+    // src/egress.ts lets the push write only this branch
     const push = await this.#run(['git', 'push', 'origin', `HEAD:refs/heads/${job.branch}`]);
     if (push.exitCode !== 0) return this.#end(job, say.pushRefused(push.stderr + push.stdout, out.costUsd));
+    job = { ...job, pushed: true };
+    this.#save(job);
 
-    const token = await repoToken(this.env, t.installationId, t.fullName, 'worker');
-    if (job.onPull) return this.#end(job, say.pushed(commits.length, job.branch, out.summary, out.costUsd));
-    const open = await gh<{ html_url: string; number: number }[]>(token, 'GET', `/repos/${t.fullName}/pulls?state=open&head=${encodeURIComponent(`${t.owner}:${job.branch}`)}`);
-    if (open.length) {
-      await comment(token, t.fullName, open[0].number, say.pushed(commits.length, job.branch, out.summary, out.costUsd));
-      return this.#end(job, `Pushed to ${open[0].html_url}.`);
+    try {
+      const token = await repoToken(this.env, t.installationId, t.fullName, 'worker');
+      if (job.onPull) return await this.#end(job, say.pushed(commits.length, job.branch, out.summary, out.costUsd));
+      const open = await gh<{ html_url: string; number: number }[]>(token, 'GET', `/repos/${t.fullName}/pulls?state=open&head=${encodeURIComponent(`${t.owner}:${job.branch}`)}`);
+      if (open.length) {
+        await comment(token, t.fullName, open[0].number, say.pushed(commits.length, job.branch, out.summary, out.costUsd));
+        return await this.#end(job, `Pushed to ${open[0].html_url}.`);
+      }
+      const pr = await gh<{ html_url: string }>(token, 'POST', `/repos/${t.fullName}/pulls`, {
+        title: commits[0].slice(0, 200), head: job.branch, base: job.base ?? t.defaultBranch, body: prBody(t, out.summary, commits, out.costUsd, !!job.checked),
+      });
+      return await this.#end(job, say.opened(pr.html_url, out.costUsd));
+    } catch (e) {
+      console.error({ event: 'run.pr_failed', sandbox: job.name, error: message(e) });
+      return this.#end(job, say.prFailed(job.branch, message(e), out.costUsd));
     }
-    const pr = await gh<{ html_url: string }>(token, 'POST', `/repos/${t.fullName}/pulls`, {
-      title: commits[0].slice(0, 200), head: job.branch, base: t.defaultBranch, body: prBody(t, out.summary, commits, out.costUsd, !!job.checked),
-    });
-    return this.#end(job, say.opened(pr.html_url, out.costUsd));
   }
 
   /** Says how it went on the issue (when there is something to say), then stops the container: billing stops with it. */
@@ -207,7 +236,7 @@ export class AgentSandbox extends DurableObject<Env> {
   }
   async #must(cmd: string[], cwd: string, what: string): Promise<Run> {
     const r = await this.#run(cmd, cwd);
-    if (r.exitCode !== 0) throw new Error(`${what} failed: ${tail(r.stderr.trim(), 800)}`);
+    if (r.exitCode !== 0) throw new RunError(`${what} failed (exit ${r.exitCode})`, tail(r.stderr.trim(), 800));
     return r;
   }
 }

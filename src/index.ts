@@ -1,10 +1,8 @@
 // The Worker: GitHub's webhook at POST /github/webhook. A signed "/agent ..." comment from an allowed person on an allowed
-// repository queues a run in that issue's sandbox (src/sandbox.ts) and is answered at once; everything else is ignored.
+// repository queues a run in its branch's sandbox (src/start.ts, src/sandbox.ts) and is answered at once; everything else is ignored.
 import type { Env } from './env.ts';
-import { branchFor, listOf, readTrigger, safeBranch, sandboxName, verifySignature, BRANCH_PREFIX, type Trigger } from './github.ts';
-import { comment, gh, react, repoToken } from './githubapi.ts';
-import { chicagoDay, limits } from './limits.ts';
-import { say } from './words.ts';
+import { listOf, readTrigger, verifySignature } from './github.ts';
+import { start } from './start.ts';
 
 export { AgentSandbox } from './sandbox.ts';
 export { RunLedger } from './ledger.ts';
@@ -33,35 +31,14 @@ export default {
     try { payload = JSON.parse(new TextDecoder().decode(body)); } catch { return new Response('Bad JSON\n', { status: 400 }); }
     const read = readTrigger(event, payload, { repos: listOf(env.ALLOWED_REPOS), users: listOf(env.ALLOWED_USERS) });
     if (!read.ok) return Response.json({ ignored: read.why }, { status: 202 });
-    ctx.waitUntil(start(env, read.trigger, request.headers.get('x-github-delivery') ?? '').catch((e) => {
+    const ledger = env.LEDGER.getByName('ledger');
+    const deps = {
+      GITHUB_APP_ID: env.GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY: env.GITHUB_APP_PRIVATE_KEY, MAX_RUNS_PER_DAY: env.MAX_RUNS_PER_DAY,
+      ledger, sandbox: (name: string) => env.SANDBOX.getByName(name),
+    };
+    ctx.waitUntil(start(deps, read.trigger, request.headers.get('x-github-delivery') ?? '').catch((e) => {
       console.error({ event: 'start.failed', repo: read.trigger.fullName, number: read.trigger.number, error: e instanceof Error ? e.message : String(e) });
     }));
     return Response.json({ queued: true }, { status: 202 });
   },
 } satisfies ExportedHandler<Env>;
-
-/** Says it was seen (👀 on the comment), checks the day's runs and the branch, and queues the run. */
-export async function start(env: Env, t: Trigger, delivery: string): Promise<void> {
-  const day = chicagoDay(Date.now()), lim = limits(env);
-  const ledger = env.LEDGER.getByName('ledger');
-  if (!(await ledger.firstTime(delivery, day))) return; // GitHub sent this one again
-  const token = await repoToken(env, t.installationId, t.fullName, 'worker');
-  await react(token, t.fullName, t.commentId, 'eyes').catch(() => {});
-  const reply = (text: string) => comment(token, t.fullName, t.number, text);
-
-  let branch = branchFor(t.number);
-  if (t.isPull) {
-    // on a pull request, only one of the runner's own: same repository, a branch it made
-    const pr = await gh<{ head: { ref: string; repo: { full_name: string } | null } }>(token, 'GET', `/repos/${t.fullName}/pulls/${t.number}`);
-    if (pr.head.repo?.full_name.toLowerCase() !== t.fullName.toLowerCase() || !pr.head.ref.startsWith(BRANCH_PREFIX) || !safeBranch(pr.head.ref)) {
-      await reply(say.notOurs());
-      return;
-    }
-    branch = pr.head.ref;
-  }
-  if (!(await ledger.take(day, lim.runsPerDay))) { await reply(say.limit(lim.runsPerDay)); return; }
-  const name = sandboxName(t.fullName, t.number);
-  const queued = await env.SANDBOX.getByName(name).begin({ name, trigger: t, branch, onPull: t.isPull });
-  if (queued === 'busy') { await ledger.giveBack(day); await reply(say.busy()); return; }
-  await reply(say.started(branch));
-}

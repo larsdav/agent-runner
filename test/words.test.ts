@@ -40,6 +40,7 @@ test('what it says on GitHub', () => {
   const body = prBody(t, 'Fixed the wrap.', ['Bar: no wrap at 360px'], 0.5, true);
   assert.match(body, /## What changed\nFixed the wrap\.\n\nCloses #7/);
   assert.match(body, /- Bar: no wrap at 360px/);
-  assert.match(body, /ran `\.agents\/check\.sh` and it passed/);
-  assert.match(prBody(t, '', [], null, false), /no `\.agents\/check\.sh`/);
+  assert.match(body, /`\.agents\/check\.sh` passed in the sandbox[\s\S]*CI's `check` on this pull request is the one to trust/);
+  assert.match(prBody(t, '', [], null, false), /no `\.agents\/check\.sh`[\s\S]*CI on this pull request is the only check/);
+  assert.match(say.prFailed('agent/issue-7', 'GitHub POST /repos/larsdav/home/pulls: HTTP 422', 2), /^Pushed to `agent\/issue-7`, but opening the pull request failed\. Model cost about \$2\.00\./);
 });
