@@ -37,6 +37,8 @@ export interface Job {
   base?: string; baseSha?: string; checked?: boolean; pushed?: boolean; ended?: string;
   /** Once Claude Code has finished: what it said and cost, the new commits, and when the push began. */
   summary?: string; costUsd?: number | null; commits?: string[]; pushStartedAt?: number;
+  /** Errors reading the container while waiting, tried again (MAX_MISSES) before the run is given up. */
+  misses?: number;
 }
 /** A command that failed: `what` is logged, `detail` (its stderr) goes only to the issue comment. */
 class RunError extends Error {
@@ -45,6 +47,7 @@ class RunError extends Error {
 }
 /** Setting up must be done well inside an alarm's 15 minutes; one still queued after this hung, and is reported. */
 const SETUP_MS = 20 * 60_000;
+const MAX_MISSES = 3;
 /** A push (with its check) still going after this is given up and reported. */
 const PUSH_MS = 20 * 60_000;
 interface Run { exitCode: number; stdout: string; stderr: string }
@@ -89,6 +92,13 @@ export class AgentSandbox extends DurableObject<Env> {
     } catch (e) {
       // logged by phase and what failed only: never a token, the issue, git's output or the agent's
       console.error({ event: 'run.failed', sandbox: job.name, phase: job.phase, error: message(e) });
+      // while waiting on Claude Code or the push, a passing error reading the container is tried again a few times
+      const waiting = this.#job() ?? job;
+      if ((waiting.phase === 'running' || waiting.phase === 'pushing') && !waiting.pushed && !(e instanceof RunError) && (waiting.misses ?? 0) < MAX_MISSES) {
+        this.#save({ ...waiting, misses: (waiting.misses ?? 0) + 1 });
+        await this.ctx.storage.setAlarm(Date.now() + CHECK_EVERY_MS);
+        return;
+      }
       const said = e instanceof RunError ? `${e.message}: ${e.detail}` : message(e);
       const now = this.#job() ?? job;
       await this.#end(now, now.pushed
@@ -194,8 +204,9 @@ export class AgentSandbox extends DurableObject<Env> {
     // the pre-push hook runs .agents/check.sh: set again here, since the agent could have turned it off
     if (job.checked) await this.#must(['git', 'config', 'core.hooksPath', '.agents/git-hooks'], REPO, 'git config');
     // src/egress.ts lets the push write only this branch
-    await this.#container.exec(['/bin/sh', '-c', PUSH_SCRIPT, 'push', `HEAD:refs/heads/${job.branch}`], { cwd: REPO, env: BASE_ENV, stdout: 'ignore', stderr: 'ignore' });
+    // saved first: an alarm cut off here is retried as "pushing" and waits, never starting a second push
     this.#save({ ...job, phase: 'pushing', summary: out.summary, costUsd: out.costUsd, commits, pushStartedAt: Date.now() });
+    await this.#container.exec(['/bin/sh', '-c', PUSH_SCRIPT, 'push', `HEAD:refs/heads/${job.branch}`], { cwd: REPO, env: BASE_ENV, stdout: 'ignore', stderr: 'ignore' });
     await this.ctx.storage.setAlarm(Date.now() + 15_000);
   }
 
