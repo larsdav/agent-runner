@@ -1,0 +1,21 @@
+{
+  "name": "agent-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Runs Claude Code on David's repos in a Cloudflare sandbox when he comments /agent on an issue, and opens a pull request",
+  "scripts": {
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
+    "typecheck": "tsc",
+    "dev": "wrangler dev"
+  },
+  "dependencies": {
+    "@cloudflare/sandbox": "1.0.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "typescript": "^6.0.3",
+    "wrangler": "^4.170.0"
+  },
+  "engines": { "node": ">=22.6" }
+}

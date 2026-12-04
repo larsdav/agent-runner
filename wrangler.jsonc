@@ -1,0 +1,49 @@
+// agent-runner: Claude Code on David's repositories, in a Cloudflare Container, started by an "/agent" comment.
+// Secrets (set by David in the dashboard, never here): GITHUB_APP_PRIVATE_KEY, GITHUB_WEBHOOK_SECRET, AI_GATEWAY_TOKEN.
+{
+  "name": "agent-runner",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-20",
+  // Files (from @cloudflare/sandbox) reads Linux error names through node:os
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    // where, as owner/name, and who: GitHub account ids (17219135 is larsdav), comma-separated. An id, unlike a login,
+    // cannot be taken by someone else.
+    "ALLOWED_REPOS": "larsdav/home",
+    "ALLOWED_USERS": "17219135",
+    // the GitHub App's numeric id, from its settings page (not a secret); empty means the webhook answers 503
+    "GITHUB_APP_ID": "",
+    // the AI Gateway that holds David's Anthropic key (BYOK); the account comes from the AI binding
+    "AI_GATEWAY_ID": "agent-runner",
+    "MODEL": "claude-opus-5-5",
+    "MAX_RUNS_PER_DAY": "10",
+    "RUN_MINUTES": "45",
+    "MAX_USD_PER_RUN": "10",
+    // hosts the sandbox may download from (GET and HEAD only, no credentials)
+    "PUBLIC_HOSTS": "registry.npmjs.org",
+    "GIT_NAME": "agent-runner",
+    "GIT_EMAIL": "agent-runner@users.noreply.github.com"
+  },
+  // only for the AI Gateway's address (getUrl); no model runs on Workers AI
+  "ai": { "binding": "AI" },
+  "durable_objects": {
+    "bindings": [
+      { "name": "SANDBOX", "class_name": "AgentSandbox" },
+      { "name": "LEDGER", "class_name": "RunLedger" }
+    ]
+  },
+  "containers": [
+    {
+      "class_name": "AgentSandbox",
+      "scheduling_policy": "durable_object",
+      "images": { "sandbox": { "dockerfile": "./Dockerfile" } }
+    }
+  ],
+  "exports": {
+    "AgentSandbox": { "type": "durable-object", "storage": "sqlite" },
+    "RunLedger": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "observability": { "enabled": true }
+}
