@@ -37,10 +37,10 @@ test('how the run ended: the last result event says, and is_error wins over a cl
 test('what it says on GitHub', () => {
   assert.match(say.opened('https://github.com/larsdav/home/pull/8', 1.234), /Opened https:\/\/github\.com\/larsdav\/home\/pull\/8\. Model cost about \$1\.23\. Nothing is merged/);
   assert.match(say.failed('boom ``` x', null), /```\nboom ''' x\n```/); // the error cannot close the fence
-  const body = prBody(t, 'Fixed the wrap.', ['Bar: no wrap at 360px'], 0.5, true);
+  const body = prBody(t, { summary: 'Fixed the wrap.', commits: ['Bar: no wrap at 360px'], usd: 0.5, checked: true });
   assert.match(body, /## What changed\nFixed the wrap\.\n\nCloses #7/);
   assert.match(body, /- Bar: no wrap at 360px/);
   assert.match(body, /`\.agents\/check\.sh` passed in the sandbox[\s\S]*CI's `check` on this pull request is the one to trust/);
-  assert.match(prBody(t, '', [], null, false), /no `\.agents\/check\.sh`[\s\S]*CI on this pull request is the only check/);
+  assert.match(prBody(t, { summary: '', commits: [], usd: null, checked: false }), /no `\.agents\/check\.sh`[\s\S]*CI on this pull request is the only check/);
   assert.match(say.prFailed('agent/issue-7', 'GitHub POST /repos/larsdav/home/pulls: HTTP 422', 2), /^Pushed to `agent\/issue-7`, but opening the pull request failed\. Model cost about \$2\.00\./);
 });

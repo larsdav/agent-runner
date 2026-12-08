@@ -6,7 +6,9 @@ reached through his AI Gateway with his own Anthropic key. `README.md` is the fu
 
 ## Commands
 
-- `.agents/check.sh`: `npm test` (node:test, pure modules only, about a second) and `npm run typecheck` (tsc). No network.
+- `.agents/check.sh`: `npm test` (node:test, pure modules only, about a second), `npm run typecheck` (tsc, strict with
+  `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes` and the rest in `tsconfig.json`) and `npm run lint` (ESLint with
+  `eslint.config.js`: typed rules, no `any`, small shallow functions; tests looser). Zero findings. No network.
 - One file: `node --experimental-strip-types --test test/egress.test.ts`
 - The container image: `docker build .` (needs Docker; not part of the check). Nothing here runs a real sandbox:
   that only happens on Cloudflare.
@@ -21,7 +23,9 @@ reached through his AI Gateway with his own Anthropic key. `README.md` is the fu
 - `src/outbound.ts`: every request from the container, handed to `handleOutbound` in `src/egress.ts`, which decides
   what it may reach and adds the one credential that goes with it (tested with a stub network).
 - `src/github.ts` (pure: signature, command, JWT, push refs), `src/githubapi.ts` (tokens and calls), `src/words.ts`
-  (prompt, outcome, every comment), `src/limits.ts` (limits and the ledger's rules), `src/ledger.ts` (`RunLedger`).
+  (prompt, outcome, every comment), `src/limits.ts` (limits and the ledger's rules), `src/ledger.ts` (`RunLedger`),
+  `src/run.ts` (a run's record, and what is retried or reported when it fails), `src/json.ts` (reading outside JSON
+  field by field). `src/global.d.ts` types `ctx.exports`.
 - `Dockerfile`: the sandbox image. `wrangler.jsonc`: vars, bindings, the container.
 
 ## Rules

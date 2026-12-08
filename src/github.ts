@@ -1,5 +1,6 @@
 // GitHub, as pure functions: the webhook's signature, the /agent command and who may give it, the App's sign-in token,
 // and which branch a push writes to. No network here; src/githubapi.ts makes the calls.
+import { field, isObj, text, type Obj } from './json.ts';
 
 const enc = new TextEncoder();
 
@@ -8,10 +9,10 @@ export const listOf = (s: string | undefined) => (s ?? '').split(/[\s,]+/).map((
 
 /** GitHub signs each delivery with the webhook secret: `X-Hub-Signature-256: sha256=<hex HMAC of the raw body>`. */
 export async function verifySignature(secret: string, body: ArrayBuffer | Uint8Array<ArrayBuffer>, header: string | null): Promise<boolean> {
-  if (!secret || !header) return false;
-  const m = /^sha256=([0-9a-f]{64})$/i.exec(header.trim());
-  if (!m) return false;
-  const sig = new Uint8Array(m[1].match(/../g)!.map((h) => parseInt(h, 16)));
+  if (secret === '' || header === null) return false;
+  const hex = /^sha256=([0-9a-f]{64})$/i.exec(header.trim())?.[1];
+  if (hex === undefined) return false;
+  const sig = new Uint8Array((hex.match(/../g) ?? []).map((h) => parseInt(h, 16)));
   const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
   return crypto.subtle.verify('HMAC', key, sig, body); // compares in constant time
 }
@@ -22,7 +23,7 @@ export async function verifySignature(secret: string, body: ArrayBuffer | Uint8A
  */
 export function parseCommand(body: string | null | undefined): string | null {
   const m = /^\/agent(?:[ \t]+|\r?\n|$)([\s\S]*)$/.exec((body ?? '').trimStart());
-  return m ? m[1].trim() : null;
+  return m?.[1]?.trim() ?? null;
 }
 
 export interface Trigger {
@@ -32,35 +33,54 @@ export interface Trigger {
 }
 export type Read = { ok: true; trigger: Trigger } | { ok: false; why: string };
 
+const nonEmpty = (x: unknown, fallback: string): string => (typeof x === 'string' && x !== '' ? x : fallback);
+
+/** An entry of digits is an account id (a login given up can be taken by someone else), compared with the id only, so
+ * an account whose login is those digits does not pass; any other entry is a login. */
+const userAllowed = (users: string[], author: unknown, login: string) =>
+  users.some((u) => (/^\d+$/.test(u) ? u === text(field(author, 'id'), '') : u === login.toLowerCase()));
+
+interface Parts { c: Obj; issue: Obj; repo: Obj; installationId: number }
+
+/** The comment, issue and repository of a new comment event, or why it is not one. */
+function partsOf(event: string | null, p: unknown): Parts | string {
+  if (event !== 'issue_comment') return `event ${String(event)}`;
+  const action = field(p, 'action');
+  if (action !== 'created') return `action ${String(action)}`;
+  const c = field(p, 'comment'), issue = field(p, 'issue'), repo = field(p, 'repository');
+  if (!isObj(c) || !isObj(issue) || !isObj(repo)) return 'not a comment';
+  return { c, issue, repo, installationId: Number(field(field(p, 'installation'), 'id')) };
+}
+
+function triggerOf(x: Parts, task: string, user: string): Trigger {
+  const { c, issue, repo } = x, fullName = text(repo.full_name, '');
+  return {
+    owner: text(field(repo.owner, 'login'), fullName.split('/')[0] ?? ''), repo: text(repo.name, fullName.split('/')[1] ?? ''), fullName,
+    defaultBranch: nonEmpty(repo.default_branch, 'main'), private: Boolean(repo.private),
+    number: Number(issue.number), isPull: Boolean(issue.pull_request), title: text(issue.title, ''), body: text(issue.body, ''),
+    task, user, commentId: Number(c.id), commentUrl: text(c.html_url, ''), installationId: x.installationId,
+  };
+}
+
 /**
  * Whether a webhook delivery is a request to work: a new comment, by a person on the list, on an issue or pull request
  * in a repository on the list, that starts with /agent. Anything else is ignored without a reply, so nobody else can
  * make the runner write anything.
  */
-export function readTrigger(event: string | null, p: any, allowed: { repos: string[]; users: string[] }): Read {
-  if (event !== 'issue_comment') return { ok: false, why: `event ${event}` };
-  if (p?.action !== 'created') return { ok: false, why: `action ${p?.action}` };
-  const c = p.comment, issue = p.issue, repo = p.repository;
-  if (!c || !issue || !repo) return { ok: false, why: 'not a comment' };
-  if (c.user?.type !== 'User') return { ok: false, why: 'not a person' };
-  const task = parseCommand(c.body);
-  if (task == null) return { ok: false, why: 'no command' };
-  const fullName = String(repo.full_name ?? '');
-  if (!allowed.repos.includes(fullName.toLowerCase())) return { ok: false, why: 'repository not allowed' };
-  const user = String(c.user?.login ?? '');
-  // an entry of digits is an account id (a login given up can be taken by someone else), compared with the id only, so
-  // an account whose login is those digits does not pass; any other entry is a login
-  const ok = allowed.users.some((u) => (/^\d+$/.test(u) ? u === String(c.user?.id) : u === user.toLowerCase()));
-  if (!ok) return { ok: false, why: 'user not allowed' };
-  const installationId = Number(p.installation?.id);
-  if (!Number.isInteger(installationId) || installationId <= 0) return { ok: false, why: 'no installation' };
-  if (issue.state !== 'open') return { ok: false, why: 'closed' };
-  return { ok: true, trigger: {
-    owner: String(repo.owner?.login ?? fullName.split('/')[0]), repo: String(repo.name ?? fullName.split('/')[1]), fullName,
-    defaultBranch: String(repo.default_branch || 'main'), private: !!repo.private,
-    number: Number(issue.number), isPull: !!issue.pull_request, title: String(issue.title ?? ''), body: String(issue.body ?? ''),
-    task, user, commentId: Number(c.id), commentUrl: String(c.html_url ?? ''), installationId,
-  } };
+export function readTrigger(event: string | null, p: unknown, allowed: { repos: string[]; users: string[] }): Read {
+  const x = partsOf(event, p);
+  if (typeof x === 'string') return { ok: false, why: x };
+  const author = x.c.user;
+  if (field(author, 'type') !== 'User') return { ok: false, why: 'not a person' };
+  const body = x.c.body;
+  const task = parseCommand(typeof body === 'string' ? body : null);
+  if (task === null) return { ok: false, why: 'no command' };
+  if (!allowed.repos.includes(text(x.repo.full_name, '').toLowerCase())) return { ok: false, why: 'repository not allowed' };
+  const user = text(field(author, 'login'), '');
+  if (!userAllowed(allowed.users, author, user)) return { ok: false, why: 'user not allowed' };
+  if (!Number.isInteger(x.installationId) || x.installationId <= 0) return { ok: false, why: 'no installation' };
+  if (x.issue.state !== 'open') return { ok: false, why: 'closed' };
+  return { ok: true, trigger: triggerOf(x, task, user) };
 }
 
 /** The branch the runner works on for an issue. Its own pull requests' branches start with this prefix. */
@@ -74,9 +94,9 @@ export const safeBranch = (b: string) => b.startsWith(BRANCH_PREFIX) && /^[A-Za-
  * to 63 lower-case letters, digits and hyphens, e.g. "larsdav-home-issue-7".
  */
 export function sandboxName(fullName: string, branch: string): string {
-  const tail = '-' + (branch.startsWith(BRANCH_PREFIX) ? branch.slice(BRANCH_PREFIX.length) : branch).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  const tail = `-${(branch.startsWith(BRANCH_PREFIX) ? branch.slice(BRANCH_PREFIX.length) : branch).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)}`;
   const head = fullName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63 - tail.length);
-  return (head || 'repo') + tail;
+  return (head === '' ? 'repo' : head) + tail;
 }
 
 /** The branch to work on for a comment on a pull request: only one of the runner's own (this repository, an agent/ branch). */
@@ -87,8 +107,8 @@ export function prBranch(pr: { head?: { ref?: string; repo?: { full_name?: strin
 
 /** The deploy branch the factory names: the first line of .agents/protected-branches that is not a comment. */
 export function deployBranch(protectedBranches: string | null): string | null {
-  const line = (protectedBranches ?? '').split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
-  return line && /^[A-Za-z0-9._/-]{1,200}$/.test(line) && !line.includes('..') && !line.startsWith('-') ? line : null;
+  const line = (protectedBranches ?? '').split('\n').map((l) => l.trim()).find((l) => l !== '' && !l.startsWith('#'));
+  return line !== undefined && /^[A-Za-z0-9._/-]{1,200}$/.test(line) && !line.includes('..') && !line.startsWith('-') ? line : null;
 }
 
 /** Branches whose .agents/protected-branches is read for the base: GitHub's default first, then the usual names. */
@@ -102,7 +122,7 @@ export const baseCandidates = (defaultBranch: string) => [...new Set([defaultBra
 export function chooseBase(defaultBranch: string, remotes: string[], fileOn: Record<string, string | null>): string {
   for (const b of baseCandidates(defaultBranch)) {
     const named = remotes.includes(b) ? deployBranch(fileOn[b] ?? null) : null;
-    if (named && remotes.includes(named)) return named;
+    if (named !== null && remotes.includes(named)) return named;
   }
   return defaultBranch;
 }
@@ -124,8 +144,8 @@ const derLength = (n: number) => {
 export function pemToPkcs8(pem: string): Uint8Array<ArrayBuffer> {
   const m = /-----BEGIN (RSA )?PRIVATE KEY-----([\s\S]+?)-----END (RSA )?PRIVATE KEY-----/.exec(pem.replace(/\\n/g, '\n'));
   if (!m) throw new Error('GITHUB_APP_PRIVATE_KEY is not a PEM private key');
-  const der = Uint8Array.from(atob(m[2].replace(/\s+/g, '')), (ch) => ch.charCodeAt(0));
-  if (!m[1]) return der;
+  const der = Uint8Array.from(atob((m[2] ?? '').replace(/\s+/g, '')), (ch) => ch.charCodeAt(0));
+  if (m[1] === undefined) return der;
   const algorithm = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
   const inner = [0x02, 0x01, 0x00, ...algorithm, 0x04, ...derLength(der.length), ...der];
   return new Uint8Array([0x30, ...derLength(inner.length), ...inner]);
@@ -148,25 +168,35 @@ export async function appJwt(appId: string, pem: string, nowS: number): Promise<
  * so the caller refuses it.
  */
 export function pushedRefs(body: Uint8Array): string[] | null {
-  const dec = new TextDecoder();
   const refs: string[] = [];
   for (let at = 0; ;) {
-    if (at + 4 > body.length) return null;
-    const len = parseInt(dec.decode(body.subarray(at, at + 4)), 16);
-    if (!Number.isInteger(len) || !/^[0-9a-f]{4}$/i.test(dec.decode(body.subarray(at, at + 4)))) return null;
-    if (len === 0) return refs.length || body.length === 4 ? refs : null;
-    if (len < 4 || at + len > body.length) return null;
-    const line = dec.decode(body.subarray(at + 4, at + len)).split('\0')[0].replace(/\n$/, '');
+    const len = pktLength(body, at);
+    if (len === null) return null;
+    if (len === 0) return refs.length > 0 || body.length === 4 ? refs : null;
+    const line = pktLine(body, at, len);
     at += len;
     if (line.startsWith('shallow ')) continue;
-    const m = /^[0-9a-f]{40,64} [0-9a-f]{40,64} (refs\/\S+)$/.exec(line);
-    if (!m) return null;
-    refs.push(m[1]);
+    const ref = /^[0-9a-f]{40,64} [0-9a-f]{40,64} (refs\/\S+)$/.exec(line)?.[1];
+    if (ref === undefined) return null;
+    refs.push(ref);
   }
 }
+
+const dec = new TextDecoder();
+/** The length of the pkt-line at `at` (0 for a flush), or null when there is no whole, well-formed one there. */
+function pktLength(body: Uint8Array, at: number): number | null {
+  if (at + 4 > body.length) return null;
+  const head = dec.decode(body.subarray(at, at + 4));
+  if (!/^[0-9a-f]{4}$/i.test(head)) return null;
+  const len = parseInt(head, 16);
+  if (len === 0) return 0;
+  return len < 4 || at + len > body.length ? null : len;
+}
+/** A pkt-line's text, without its capabilities (after a NUL) and its newline. */
+const pktLine = (body: Uint8Array, at: number, len: number) => (dec.decode(body.subarray(at + 4, at + len)).split('\0')[0] ?? '').replace(/\n$/, '');
 
 /** A push may write only the run's own branch (or be git's empty probe); anything else is refused before GitHub sees it. */
 export const pushAllowed = (body: Uint8Array, branch: string) => {
   const refs = pushedRefs(body);
-  return !!refs && refs.every((r) => r === `refs/heads/${branch}`);
+  return refs !== null && refs.every((r) => r === `refs/heads/${branch}`);
 };

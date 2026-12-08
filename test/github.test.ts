@@ -8,13 +8,13 @@ const enc = new TextEncoder();
 
 test('a delivery counts only with the signature of its exact body', async () => {
   const body = enc.encode('{"action":"created"}');
-  const sig = 'sha256=' + createHmac('sha256', 's3cret').update(body).digest('hex');
+  const sig = `sha256=${createHmac('sha256', 's3cret').update(body).digest('hex')}`;
   assert.equal(await verifySignature('s3cret', body, sig), true);
   assert.equal(await verifySignature('s3cret', body, sig.toUpperCase().replace('SHA256', 'sha256')), true);
   assert.equal(await verifySignature('other', body, sig), false);
   assert.equal(await verifySignature('s3cret', enc.encode('{"action":"edited"}'), sig), false);
   assert.equal(await verifySignature('s3cret', body, null), false);
-  assert.equal(await verifySignature('s3cret', body, 'sha1=' + 'a'.repeat(40)), false);
+  assert.equal(await verifySignature('s3cret', body, `sha1=${'a'.repeat(40)}`), false);
   assert.equal(await verifySignature('', body, sig), false); // no secret set: nothing passes
 });
 
@@ -28,7 +28,7 @@ test('the command: a comment that starts with /agent, the rest is the task', () 
   assert.equal(parseCommand(null), null);
 });
 
-const payload = (over: any = {}) => ({
+const payload = (over: Record<string, unknown> = {}) => ({
   action: 'created', installation: { id: 42 },
   repository: { full_name: 'larsdav/home', name: 'home', owner: { login: 'larsdav' }, default_branch: 'main', private: true },
   issue: { number: 7, title: 'Bar on phones', body: 'It wraps', state: 'open' },
@@ -41,7 +41,7 @@ test('only a new /agent comment, by a listed person, on a listed repository, sta
   const ok = readTrigger('issue_comment', payload(), allowed);
   assert.ok(ok.ok);
   assert.deepEqual(ok.ok && [ok.trigger.fullName, ok.trigger.number, ok.trigger.task, ok.trigger.isPull, ok.trigger.installationId, ok.trigger.user], ['larsdav/home', 7, 'fix it', false, 42, 'LarsDav']);
-  const why = (e: string | null, p: any) => { const r = readTrigger(e, p, allowed); return r.ok ? 'ok' : r.why; };
+  const why = (e: string | null, p: unknown) => { const r = readTrigger(e, p, allowed); return r.ok ? 'ok' : r.why; };
   assert.equal(why('issues', payload()), 'event issues');
   assert.equal(why('issue_comment', payload({ action: 'edited' })), 'action edited'); // editing an old comment starts nothing
   assert.equal(why('issue_comment', payload({ comment: { ...payload().comment, user: { login: 'someone', id: 1, type: 'User' } } })), 'user not allowed');
@@ -66,12 +66,12 @@ test('branches and sandbox names', () => {
   // by branch: an issue and its pull request (same branch) share one sandbox, so they never run at once
   assert.equal(sandboxName('larsdav/home', 'agent/issue-7'), 'larsdav-home-issue-7');
   assert.equal(sandboxName('Lars.Dav/Some_Repo', 'agent/issue-12'), 'lars-dav-some-repo-issue-12');
-  const long = sandboxName('a'.repeat(80) + '/b', 'agent/issue-123456');
+  const long = sandboxName(`${'a'.repeat(80)}/b`, 'agent/issue-123456');
   assert.ok(long.length <= 63 && long.endsWith('-issue-123456') && /^[a-z0-9][a-z0-9-]*$/.test(long));
 });
 
 test('a pull request is worked on only when it is the runner\'s own', () => {
-  const pr = (ref: string, repo: string | null = 'larsdav/home') => ({ head: { ref, repo: repo == null ? null : { full_name: repo } } });
+  const pr = (ref: string, repo: string | null = 'larsdav/home') => ({ head: { ref, repo: repo === null ? null : { full_name: repo } } });
   assert.equal(prBranch(pr('agent/issue-7'), 'larsdav/home'), 'agent/issue-7');
   assert.equal(prBranch(pr('main'), 'larsdav/home'), null);
   assert.equal(prBranch(pr('feature/x'), 'larsdav/home'), null);
@@ -111,7 +111,7 @@ test('the App JWT is signed with the PKCS #1 key GitHub hands out, and good for 
 const pkt = (s: string) => (s.length + 4).toString(16).padStart(4, '0') + s;
 const sha = (c: string) => c.repeat(40);
 test('a push names the branches it writes before its pack; anything else is refused', () => {
-  const push = (...lines: string[]) => enc.encode(lines.join('') + '0000PACK...');
+  const push = (...lines: string[]) => enc.encode(`${lines.join('')}0000PACK...`);
   assert.deepEqual(pushedRefs(push(pkt(`${sha('0')} ${sha('a')} refs/heads/agent/issue-7\0report-status side-band-64k\n`))), ['refs/heads/agent/issue-7']);
   assert.deepEqual(pushedRefs(push(pkt(`shallow ${sha('c')}\n`), pkt(`${sha('a')} ${sha('b')} refs/heads/agent/issue-7\0caps\n`), pkt(`${sha('a')} ${sha('0')} refs/heads/main\n`))),
     ['refs/heads/agent/issue-7', 'refs/heads/main']);

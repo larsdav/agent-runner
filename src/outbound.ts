@@ -10,14 +10,14 @@ import type { Env } from './env.ts';
 export interface OutboundProps { repo: string; branch: string; installationId: number; gateway: string }
 
 export class Outbound extends WorkerEntrypoint<Env, OutboundProps> {
-  fetch(request: Request): Promise<Response> {
+  override fetch(request: Request): Promise<Response> {
     const p = this.ctx.props;
     return handleOutbound(request, {
       rules: { gateway: p.gateway, repo: p.repo, publicHosts: listOf(this.env.PUBLIC_HOSTS) },
       branch: p.branch,
       gatewayToken: this.env.AI_GATEWAY_TOKEN,
       // git over HTTPS takes the token as the password of "x-access-token"; it is good for this repository's code only
-      gitAuth: async () => `Basic ${btoa(`x-access-token:${await repoToken(this.env, p.installationId, p.repo, 'sandbox')}`)}`,
+      gitAuth: async () => `Basic ${btoa(`x-access-token:${await repoToken(this.env, { installationId: p.installationId, fullName: p.repo }, 'sandbox')}`)}`,
       fetch: (input, init) => fetch(input, init),
     });
   }

@@ -9,25 +9,25 @@ const creds = { GITHUB_APP_ID: '12345', GITHUB_APP_PRIVATE_KEY: pem };
 
 test('a token is for one repository with the scope asked for, and is kept until 5 minutes before it ends', async () => {
   forgetTokens();
-  const asked: any[] = [];
+  const asked: { url: string; body: { permissions: unknown }; auth: string | null }[] = [];
   const now = Date.parse('2026-12-03T12:00:00Z');
-  const f = (async (url: string, init: any) => {
-    asked.push({ url, body: JSON.parse(init.body), auth: init.headers.authorization });
-    return Response.json({ token: `t${asked.length}`, expires_at: '2026-12-03T13:00:00Z' }, { status: 201 });
+  const f = ((url: string, init: RequestInit) => {
+    asked.push({ url, body: JSON.parse(typeof init.body === 'string' ? init.body : 'null'), auth: new Headers(init.headers).get('authorization') });
+    return Promise.resolve(Response.json({ token: `t${asked.length}`, expires_at: '2026-12-03T13:00:00Z' }, { status: 201 }));
   }) as typeof fetch;
-  assert.equal(await repoToken(creds, 42, 'larsdav/home', 'sandbox', f, now), 't1');
+  assert.equal(await repoToken({ ...creds, f, now }, { installationId: 42, fullName: 'larsdav/home' }, 'sandbox'), 't1');
   assert.deepEqual(asked[0].body, { repositories: ['home'], permissions: { contents: 'write' } });
   assert.equal(asked[0].url, 'https://api.github.com/app/installations/42/access_tokens');
   assert.match(asked[0].auth, /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
-  assert.equal(await repoToken(creds, 42, 'larsdav/home', 'sandbox', f, now + 30 * 60_000), 't1'); // kept
-  assert.equal(await repoToken(creds, 42, 'larsdav/home', 'worker', f, now), 't2'); // another scope, another token
+  assert.equal(await repoToken({ ...creds, f, now: now + 30 * 60_000 }, { installationId: 42, fullName: 'larsdav/home' }, 'sandbox'), 't1'); // kept
+  assert.equal(await repoToken({ ...creds, f, now }, { installationId: 42, fullName: 'larsdav/home' }, 'worker'), 't2'); // another scope, another token
   assert.deepEqual(asked[1].body.permissions, { contents: 'read', issues: 'write', pull_requests: 'write' });
-  assert.equal(await repoToken(creds, 42, 'larsdav/home', 'sandbox', f, now + 56 * 60_000), 't3'); // too close to its end
-  const refused = (async () => new Response('{"message":"Bad credentials"}', { status: 401 })) as typeof fetch;
-  await assert.rejects(repoToken(creds, 42, 'larsdav/notes', 'sandbox', refused, now), (e: Error) => e.message === 'installation token: HTTP 401');
+  assert.equal(await repoToken({ ...creds, f, now: now + 56 * 60_000 }, { installationId: 42, fullName: 'larsdav/home' }, 'sandbox'), 't3'); // too close to its end
+  const refused = (() => Promise.resolve(new Response('{"message":"Bad credentials"}', { status: 401 }))) as typeof fetch;
+  await assert.rejects(repoToken({ ...creds, f: refused, now }, { installationId: 42, fullName: 'larsdav/notes' }, 'sandbox'), (e: Error) => e.message === 'installation token: HTTP 401');
 });
 
 test('an API refusal names the call and status, never the reply', async () => {
-  const f = (async () => new Response('{"message":"secret detail"}', { status: 422 })) as typeof fetch;
-  await assert.rejects(gh('t', 'GET', '/repos/larsdav/home/pulls?head=x', undefined, f), (e: Error) => e.message === 'GitHub GET /repos/larsdav/home/pulls: HTTP 422');
+  const f = (() => Promise.resolve(new Response('{"message":"secret detail"}', { status: 422 }))) as typeof fetch;
+  await assert.rejects(gh({ token: 't', f }, { method: 'GET', path: '/repos/larsdav/home/pulls?head=x' }), (e: Error) => e.message === 'GitHub GET /repos/larsdav/home/pulls: HTTP 422');
 });
