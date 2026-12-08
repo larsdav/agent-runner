@@ -16,13 +16,3 @@ export interface Env {
   // secrets
   GITHUB_APP_PRIVATE_KEY: string; GITHUB_WEBHOOK_SECRET: string; AI_GATEWAY_TOKEN: string;
 }
-
-// ctx.exports: the loopback bindings for this module's exports (Outbound is what the sandbox's traffic goes through).
-declare global {
-  namespace Cloudflare {
-    interface GlobalProps {
-      mainModule: typeof import('./index.ts');
-      durableNamespaces: 'AgentSandbox' | 'RunLedger';
-    }
-  }
-}

@@ -19,8 +19,8 @@ test('limits fall back to their defaults and stay in range', () => {
 const kvOf = () => {
   const m = new Map<string, unknown>();
   return {
-    m, get: (k: string) => m.get(k) as any, put: (k: string, v: unknown) => { m.set(k, v); }, delete: (k: string) => m.delete(k),
-    list: ({ prefix = '' } = {}) => [...m].filter(([k]) => k.startsWith(prefix)).sort() as [string, any][],
+    m, get: (k: string) => m.get(k), put: (k: string, v: unknown) => { m.set(k, v); }, delete: (k: string) => m.delete(k),
+    list: ({ prefix = '' } = {}) => [...m].filter(([k]) => k.startsWith(prefix)).sort(),
   };
 };
 

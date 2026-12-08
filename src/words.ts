@@ -1,9 +1,10 @@
 // The words: the prompt Claude Code is given, how its run ended, and what the runner says back on GitHub.
 import type { Trigger } from './github.ts';
+import { field, isObj, text, type Obj } from './json.ts';
 
 /** Linux refuses one argument of 128 KiB or more, and the prompt is one argument; the issue text is cut well before. */
 const BODY_MAX = 20_000, TASK_MAX = 8_000;
-const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '\n[cut here: too long]' : s);
+const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n[cut here: too long]` : s);
 
 export function buildPrompt(t: Trigger, branch: string, onPull: boolean): string {
   const what = onPull ? `pull request #${t.number}, "${t.title}"` : `issue #${t.number}, "${t.title}"`;
@@ -34,52 +35,64 @@ export type Outcome = { ok: true; summary: string; costUsd: number | null } | { 
  * failure still exits 0 with subtype "success"). With no result event, the exit code and the end of stderr.
  */
 export function readOutcome(events: string, exitCode: number, stderr: string): Outcome {
-  let last: any = null;
-  for (const line of events.split('\n')) {
-    if (!line.trim()) continue;
-    try { const e = JSON.parse(line); if (e && e.type === 'result') last = e; } catch { /* a partial line */ }
-  }
+  const last = lastResult(events);
   if (!last) return { ok: false, error: `Claude Code exited with ${exitCode} without a result.\n${stderr.slice(-1500)}`.trim(), costUsd: null };
-  const costUsd = typeof last.total_cost_usd === 'number' ? last.total_cost_usd : null;
-  if (last.is_error) return { ok: false, error: String(last.result || last.subtype || 'failed'), costUsd };
-  return { ok: true, summary: String(last.result ?? '').trim(), costUsd };
+  const spent = last.total_cost_usd;
+  const costUsd = typeof spent === 'number' ? spent : null;
+  const failed = Boolean(last.is_error); // any true-ish value, as Claude Code's own JSON has only true or false
+  if (failed) return { ok: false, error: said(last.result) ?? said(last.subtype) ?? 'failed', costUsd };
+  return { ok: true, summary: text(last.result, '').trim(), costUsd };
 }
+/** The last `result` event in the stream; lines that are not JSON (a partial last line) are skipped. */
+function lastResult(events: string): Obj | null {
+  let last: Obj | null = null;
+  for (const line of events.split('\n')) {
+    if (line.trim() === '') continue;
+    try { const e: unknown = JSON.parse(line); if (isObj(e) && field(e, 'type') === 'result') last = e; } catch { /* a partial line */ }
+  }
+  return last;
+}
+/** A field that says something: a string that is not empty. */
+const said = (x: unknown) => (typeof x === 'string' && x !== '' ? x : null);
 
 const FOOTER = '\n\n---\n_From agent-runner: Claude Code in a Cloudflare sandbox._';
-const cost = (usd: number | null) => (usd == null ? '' : ` Model cost about $${usd < 0.01 ? '0.01' : usd.toFixed(2)}.`);
-const fence = (s: string) => '```\n' + s.replace(/```/g, "'''").slice(-3000) + '\n```';
+const cost = (usd: number | null) => (usd === null ? '' : ` Model cost about $${usd < 0.01 ? '0.01' : usd.toFixed(2)}.`);
+const FENCE = '```';
+const fence = (s: string) => `${FENCE}\n${s.replace(/```/g, "'''").slice(-3000)}\n${FENCE}`;
+/** How a finished run went, for the comments: what Claude Code said, and its model cost when known. */
+export interface Said { summary: string; usd: number | null }
 
 export const say = {
-  started: (branch: string) => `Working on it in a sandbox, on \`${branch}\`. I'll comment here when it's done.` + FOOTER,
-  busy: () => 'A run for this one is still going; I left it alone. Comment again once it has reported back.' + FOOTER,
-  limit: (max: number) => `That's all ${max} runs for today. Comment again tomorrow.` + FOOTER,
-  notOurs: () => 'I only work on my own pull requests (branches starting `agent/`). Comment `/agent` on the issue instead.' + FOOTER,
-  failed: (error: string, usd: number | null) => `The run did not finish, and nothing was pushed.${cost(usd)}\n\n${fence(error)}` + FOOTER,
-  noChanges: (summary: string, usd: number | null) => `Done, with no changes to the code.${cost(usd)}\n\n${summary || '(no summary)'}` + FOOTER,
-  pushRefused: (output: string, usd: number | null) => `The work is done but the push was refused (usually because \`.agents/check.sh\` failed), so nothing was pushed.${cost(usd)}\n\n${fence(output)}` + FOOTER,
-  prFailed: (branch: string, error: string, usd: number | null) => `Pushed to \`${branch}\`, but opening the pull request failed.${cost(usd)} Open it from the branch, or comment \`/agent\` again.\n\n${fence(error)}` + FOOTER,
-  opened: (url: string, usd: number | null) => `Opened ${url}.${cost(usd)} Nothing is merged: that is yours to do.` + FOOTER,
-  pushed: (n: number, branch: string, summary: string, usd: number | null) =>
-    `Pushed ${n} commit${n === 1 ? '' : 's'} to \`${branch}\`.${cost(usd)}\n\n${summary || '(no summary)'}` + FOOTER,
+  started: (branch: string) => `Working on it in a sandbox, on \`${branch}\`. I'll comment here when it's done.${FOOTER}`,
+  busy: () => `A run for this one is still going; I left it alone. Comment again once it has reported back.${FOOTER}`,
+  limit: (max: number) => `That's all ${max} runs for today. Comment again tomorrow.${FOOTER}`,
+  notOurs: () => `I only work on my own pull requests (branches starting \`agent/\`). Comment \`/agent\` on the issue instead.${FOOTER}`,
+  failed: (error: string, usd: number | null) => `The run did not finish, and nothing was pushed.${cost(usd)}\n\n${fence(error)}${FOOTER}`,
+  noChanges: (summary: string, usd: number | null) => `Done, with no changes to the code.${cost(usd)}\n\n${summary || '(no summary)'}${FOOTER}`,
+  pushRefused: (output: string, usd: number | null) => `The work is done but the push was refused (usually because \`.agents/check.sh\` failed), so nothing was pushed.${cost(usd)}\n\n${fence(output)}${FOOTER}`,
+  prFailed: (branch: string, error: string, usd: number | null) => `Pushed to \`${branch}\`, but opening the pull request failed.${cost(usd)} Open it from the branch, or comment \`/agent\` again.\n\n${fence(error)}${FOOTER}`,
+  opened: (url: string, usd: number | null) => `Opened ${url}.${cost(usd)} Nothing is merged: that is yours to do.${FOOTER}`,
+  pushed: (n: number, branch: string, run: Said) =>
+    `Pushed ${n} commit${n === 1 ? '' : 's'} to \`${branch}\`.${cost(run.usd)}\n\n${run.summary || '(no summary)'}${FOOTER}`,
 };
 
 /** The pull request's description, in the factory template's headings (What changed, Checked, Notes). */
-export function prBody(t: Trigger, summary: string, commits: string[], usd: number | null, checked: boolean): string {
-  return [
+export function prBody(t: Trigger, run: Said & { commits: string[]; checked: boolean }): string {
+  return `${[
     '## What changed',
-    summary || '(the agent gave no summary)',
+    run.summary || '(the agent gave no summary)',
     '',
     `Closes #${t.number}`,
     '',
     '## Commits',
-    ...commits.map((c) => `- ${c}`),
+    ...run.commits.map((c) => `- ${c}`),
     '',
     '## Checked',
-    checked
+    run.checked
       ? '`.agents/check.sh` passed in the sandbox (the factory\'s pre-push hook, set again by the runner just before the push). The agent could change files there, so CI\'s `check` on this pull request is the one to trust. No independent review yet.'
       : 'This repository has no `.agents/check.sh`, so nothing checked it before the push: CI on this pull request is the only check. No independent review yet.',
     '',
     '## Notes',
-    `Requested in ${t.commentUrl}.${cost(usd)}`,
-  ].join('\n') + FOOTER;
+    `Requested in ${t.commentUrl}.${cost(run.usd)}`,
+  ].join('\n')}${FOOTER}`;
 }

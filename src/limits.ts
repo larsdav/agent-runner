@@ -4,38 +4,38 @@
 export const chicagoDay = (now: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
 
 /** A whole number from a var, between min and max; the default when it is missing or not a number. */
-export function intVar(v: string | undefined, def: number, min: number, max: number): number {
+export function intVar(v: string | undefined, def: number, [min, max]: readonly [number, number]): number {
   const n = Number(v);
-  return v != null && v.trim() !== '' && Number.isInteger(n) ? Math.min(max, Math.max(min, n)) : def;
+  return v !== undefined && v.trim() !== '' && Number.isInteger(n) ? Math.min(max, Math.max(min, n)) : def;
 }
 /** Dollars a run may spend on the model (Claude Code's --max-budget-usd), as it wants them: "10" or "2.5". */
 export function usdVar(v: string | undefined, def: number): string {
   const n = Number(v);
-  return String(v != null && Number.isFinite(n) && n > 0 && n <= 100 ? n : def);
+  return String(v !== undefined && Number.isFinite(n) && n > 0 && n <= 100 ? n : def);
 }
 
 export const limits = (env: { MAX_RUNS_PER_DAY?: string; RUN_MINUTES?: string; MAX_USD_PER_RUN?: string }) => ({
-  runsPerDay: intVar(env.MAX_RUNS_PER_DAY, 10, 1, 100),
-  runMinutes: intVar(env.RUN_MINUTES, 45, 5, 300),
+  runsPerDay: intVar(env.MAX_RUNS_PER_DAY, 10, [1, 100]),
+  runMinutes: intVar(env.RUN_MINUTES, 45, [5, 300]),
   usdPerRun: usdVar(env.MAX_USD_PER_RUN, 10),
 });
 
 // ---- the ledger's rules (src/ledger.ts keeps them in one Durable Object's storage) ----
 
-/** The part of a Durable Object's synchronous storage the ledger uses. */
+/** The part of a Durable Object's synchronous storage the ledger uses. What it holds is read back as unknown. */
 export interface Kv {
-  get<T = unknown>(key: string): T | undefined; put<T>(key: string, value: T): void; delete(key: string): boolean;
-  list<T = unknown>(o?: { prefix?: string }): Iterable<[string, T]>;
+  get(key: string): unknown; put(key: string, value: unknown): void; delete(key: string): boolean;
+  list(o?: { prefix?: string }): Iterable<[string, unknown]>;
 }
 const SEEN_DAYS = 3;
 
 /** False when GitHub sent this delivery before (it redelivers on a slow answer). Forgets what is older than 3 days. */
 export function firstTime(kv: Kv, delivery: string, day: string): boolean {
-  if (!delivery) return true;
+  if (delivery === '') return true;
   if (kv.get(`seen:${delivery}`) !== undefined) return false;
   kv.put(`seen:${delivery}`, day);
   const cutoff = new Date(Date.parse(day) - SEEN_DAYS * 86_400_000).toISOString().slice(0, 10);
-  const old = [...kv.list<string>({ prefix: 'seen:' })].filter(([, v]) => v < cutoff).map(([k]) => k)
+  const old = [...kv.list({ prefix: 'seen:' })].filter(([, v]) => typeof v === 'string' && v < cutoff).map(([k]) => k)
     .concat([...kv.list({ prefix: 'runs:' })].filter(([k]) => k.slice(5) < cutoff).map(([k]) => k));
   for (const k of old) kv.delete(k); // collected first: no deleting under a running list
   return true;

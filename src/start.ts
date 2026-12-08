@@ -1,28 +1,29 @@
 // What the webhook does with a request to work: 👀 on the comment, the pull request check, the day's runs, then the run
 // is queued in its branch's sandbox. Kept apart from src/index.ts so it can be tested without the Workers runtime.
 import { branchFor, prBranch, sandboxName, type Trigger } from './github.ts';
-import { comment, gh, react, repoToken, type AppCreds } from './githubapi.ts';
+import { comment, gh, react, repoToken, type AppCreds, type Io } from './githubapi.ts';
 import { chicagoDay, limits } from './limits.ts';
 import { say } from './words.ts';
-import type { Job } from './sandbox.ts';
+import type { Job } from './run.ts';
 
-export interface StartDeps extends AppCreds {
+/** What start needs from the Worker; `f` and `now` (Io) only from tests. */
+export interface StartDeps extends AppCreds, Io {
   MAX_RUNS_PER_DAY?: string; RUN_MINUTES?: string; MAX_USD_PER_RUN?: string;
   ledger: { firstTime(delivery: string, day: string): Promise<boolean> | boolean; take(day: string, max: number): Promise<boolean> | boolean; giveBack(day: string): Promise<void> | void };
   sandbox: (name: string) => { begin(job: Pick<Job, 'name' | 'trigger' | 'branch' | 'onPull'>): Promise<'queued' | 'busy'> };
 }
 
-export async function start(d: StartDeps, t: Trigger, delivery: string, now = Date.now(), f: typeof fetch = fetch): Promise<string> {
-  const day = chicagoDay(now), lim = limits(d);
+export async function start(d: StartDeps, t: Trigger, delivery: string): Promise<string> {
+  const day = chicagoDay(d.now ?? Date.now()), lim = limits(d);
   if (!(await d.ledger.firstTime(delivery, day))) return 'seen'; // GitHub sent this one again
-  const token = await repoToken(d, t.installationId, t.fullName, 'worker', f, now);
-  await react(token, t.fullName, t.commentId, 'eyes', f).catch(() => {});
-  const reply = (text: string) => comment(token, t.fullName, t.number, text, f);
+  const by = { token: await repoToken(d, t, 'worker'), f: d.f };
+  await react(by, t, 'eyes').catch(() => undefined);
+  const reply = (text: string) => comment(by, t, text);
 
   let branch = branchFor(t.number);
   if (t.isPull) {
-    const ours = prBranch(await gh(token, 'GET', `/repos/${t.fullName}/pulls/${t.number}`, undefined, f), t.fullName);
-    if (!ours) { await reply(say.notOurs()); return 'not ours'; }
+    const ours = prBranch(await gh<Parameters<typeof prBranch>[0]>(by, { method: 'GET', path: `/repos/${t.fullName}/pulls/${t.number}` }), t.fullName);
+    if (ours === null) { await reply(say.notOurs()); return 'not ours'; }
     branch = ours;
   }
   if (!(await d.ledger.take(day, lim.runsPerDay))) { await reply(say.limit(lim.runsPerDay)); return 'limit'; }

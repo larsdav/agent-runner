@@ -163,7 +163,7 @@ The Worker's logs (Workers & Pages, agent-runner, Logs) show `run.started` and `
 
 ## Develop
 
-`npm install`, then `.agents/check.sh` (tests and type check). The tests cover everything outside the Workers runtime:
+`npm install`, then `.agents/check.sh` (tests, type check and lint: `npm run lint`, ESLint with `eslint.config.js`). The tests cover everything outside the Workers runtime:
 the webhook signature, the command and who may give it, the App's JWT, tokens, the egress rules and the credential
 each request leaves with (`handleOutbound` with a stub network), what a push may write, the ledger, what a request to
 work does before the sandbox (`start`), the prompt and the reports. The container and Durable Object only run on Cloudflare; `docker build .` checks the image builds.

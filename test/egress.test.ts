@@ -55,7 +55,7 @@ test('no credential or gateway header the sandbox sets ever leaves', () => {
 
 const pkt = (s: string) => (s.length + 4).toString(16).padStart(4, '0') + s;
 const zero = '0'.repeat(40), one = '1'.repeat(40);
-const pushBody = (ref: string) => pkt(`${zero} ${one} ${ref}\0report-status\n`) + '0000PACK';
+const pushBody = (ref: string) => `${pkt(`${zero} ${one} ${ref}\0report-status\n`)}0000PACK`;
 
 /** handleOutbound with a stub network: what went out, and with which headers. */
 async function through(req: Request) {
@@ -63,8 +63,8 @@ async function through(req: Request) {
   let tokens = 0;
   const res = await handleOutbound(req, {
     rules, branch: 'agent/issue-7', gatewayToken: 'GW-TOKEN',
-    gitAuth: async () => { tokens++; return 'Basic GIT-TOKEN'; },
-    fetch: (async (url: URL, init: RequestInit) => { sent.push({ url: String(url), init }); return new Response('ok'); }) as typeof fetch,
+    gitAuth: () => { tokens++; return Promise.resolve('Basic GIT-TOKEN'); },
+    fetch: ((url: URL, init: RequestInit) => { sent.push({ url: String(url), init }); return Promise.resolve(new Response('ok')); }) as typeof fetch,
   });
   const out = sent[0];
   return { status: res.status, text: await res.text(), sent: sent.length, tokens, headers: out ? new Headers(out.init.headers) : null, init: out?.init };

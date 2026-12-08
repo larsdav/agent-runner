@@ -18,34 +18,54 @@ export type Decision =
   | { kind: 'public' } // a package download: passed on with no credential
   | { kind: 'deny'; why: string };
 
+const deny = (why: string): Decision => ({ kind: 'deny', why });
+
+/** What is wrong with the address itself, whatever its host: not HTTPS, or credentials or a port in it. */
+function badAddress(url: URL): Decision | null {
+  if (url.protocol !== 'https:') return deny(`${url.hostname} is reachable only over HTTPS`);
+  if (url.username !== '' || url.password !== '' || (url.port !== '' && url.port !== '443')) return deny('no credentials or ports in the address');
+  return null;
+}
+
 export function decide(url: URL, method: string, rules: EgressRules): Decision {
-  if (url.protocol !== 'https:') return { kind: 'deny', why: `${url.hostname} is reachable only over HTTPS` };
-  if (url.username || url.password || (url.port && url.port !== '443')) return { kind: 'deny', why: 'no credentials or ports in the address' };
+  const bad = badAddress(url);
+  if (bad) return bad;
   const host = url.hostname.toLowerCase();
-  const gw = new URL(rules.gateway);
   // an encoded "/" or "." could walk the path somewhere a prefix check does not see
   const encoded = /%2e|%2f|%5c/i.test(url.pathname);
-  if (host === gw.hostname) {
-    // only the Anthropic route: no other provider, and not the universal endpoint (which names its provider in the body)
-    const anthropic = gw.pathname.replace(/\/+$/, '') + '/anthropic/';
-    if (encoded || !url.pathname.startsWith(anthropic)) return { kind: 'deny', why: 'only Anthropic through this gateway' };
-    return method === 'POST' || method === 'GET' ? { kind: 'gateway' } : { kind: 'deny', why: 'unexpected model request' };
-  }
-  if (host === 'github.com') {
-    // git's smart HTTP: /<owner>/<name>(.git)/info/refs?service=..., /git-upload-pack (fetch), /git-receive-pack (push)
-    const m = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/(info\/refs|git-upload-pack|git-receive-pack)$/.exec(url.pathname);
-    if (encoded || !m || `${m[1]}/${m[2]}`.toLowerCase() !== rules.repo.toLowerCase()) return { kind: 'deny', why: 'only this repository on github.com' };
-    const service = m[3] === 'info/refs' ? url.searchParams.get('service') : m[3];
-    if (m[3] === 'info/refs' && method !== 'GET') return { kind: 'deny', why: 'unexpected git request' };
-    if (m[3] !== 'info/refs' && method !== 'POST') return { kind: 'deny', why: 'unexpected git request' };
-    if (service === 'git-upload-pack') return { kind: 'git-read' };
-    if (service === 'git-receive-pack') return m[3] === 'info/refs' ? { kind: 'git-read' } : { kind: 'git-push' };
-    return { kind: 'deny', why: 'unexpected git request' };
-  }
+  const gw = new URL(rules.gateway);
+  if (host === gw.hostname) return encoded ? deny('only Anthropic through this gateway') : toGateway(url, method, gw);
+  if (host === 'github.com') return encoded ? deny('only this repository on github.com') : toGithub(url, method, rules.repo);
   if (rules.publicHosts.includes(host)) {
-    return method === 'GET' || method === 'HEAD' ? { kind: 'public' } : { kind: 'deny', why: `${host} is read only from here` };
+    return method === 'GET' || method === 'HEAD' ? { kind: 'public' } : deny(`${host} is read only from here`);
   }
-  return { kind: 'deny', why: `${host} is not reachable from this sandbox` };
+  return deny(`${host} is not reachable from this sandbox`);
+}
+
+/** Only the Anthropic route: no other provider, and not the universal endpoint (which names its provider in the body). */
+function toGateway(url: URL, method: string, gw: URL): Decision {
+  const anthropic = `${gw.pathname.replace(/\/+$/, '')}/anthropic/`;
+  if (!url.pathname.startsWith(anthropic)) return deny('only Anthropic through this gateway');
+  return method === 'POST' || method === 'GET' ? { kind: 'gateway' } : deny('unexpected model request');
+}
+
+/** git's smart HTTP: /<owner>/<name>(.git)/info/refs?service=..., /git-upload-pack (fetch), /git-receive-pack (push). */
+function toGithub(url: URL, method: string, repo: string): Decision {
+  const path = gitPath(url, repo);
+  if (path === null) return deny('only this repository on github.com');
+  const refs = path === 'info/refs';
+  // the ref listing is a GET that names its service; the exchange itself is a POST to the service's own path
+  if (method !== (refs ? 'GET' : 'POST')) return deny('unexpected git request');
+  const service = refs ? url.searchParams.get('service') : path;
+  if (service === 'git-upload-pack') return { kind: 'git-read' };
+  if (service === 'git-receive-pack') return refs ? { kind: 'git-read' } : { kind: 'git-push' };
+  return deny('unexpected git request');
+}
+/** The git endpoint asked for (info/refs, git-upload-pack or git-receive-pack) when the path is this repository's. */
+function gitPath(url: URL, repo: string): string | null {
+  const m = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/(info\/refs|git-upload-pack|git-receive-pack)$/.exec(url.pathname);
+  if (!m || `${m[1] ?? ''}/${m[2] ?? ''}`.toLowerCase() !== repo.toLowerCase()) return null;
+  return m[3] ?? null;
 }
 
 /**
@@ -76,7 +96,7 @@ export interface OutboundDeps {
   fetch: typeof fetch;
 }
 
-const refuse = (why: string) => new Response(why + '\n', { status: 403 });
+const refuse = (why: string) => new Response(`${why}\n`, { status: 403 });
 
 export async function handleOutbound(request: Request, d: OutboundDeps): Promise<Response> {
   const url = new URL(request.url);
@@ -97,7 +117,7 @@ export async function handleOutbound(request: Request, d: OutboundDeps): Promise
       headers.set('authorization', await d.gitAuth());
       return send({ body: request.body });
     case 'git-push': {
-      if (request.headers.get('content-encoding')) return refuse('a compressed push is not accepted');
+      if ((request.headers.get('content-encoding') ?? '') !== '') return refuse('a compressed push is not accepted');
       if (Number(request.headers.get('content-length') ?? 0) > MAX_PUSH_BYTES) return refuse('the push is too large for the runner (50 MB)');
       const body = new Uint8Array(await request.arrayBuffer());
       if (body.byteLength > MAX_PUSH_BYTES) return refuse('the push is too large for the runner (50 MB)');
