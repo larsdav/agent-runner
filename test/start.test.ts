@@ -33,7 +33,7 @@ function world(o: { runsLeft?: number; begin?: () => Promise<'queued' | 'busy'>;
   const d: StartDeps = {
     GITHUB_APP_ID: '1', GITHUB_APP_PRIVATE_KEY: pem, MAX_RUNS_PER_DAY: '5', f, now: NOW,
     ledger: { firstTime: () => !o.seen, take: () => (runs > 0 ? (runs--, true) : false), giveBack: () => { runs++; given++; } },
-    sandbox: (name) => ({ begin: (job) => { begun.push({ name, ...job }); return o.begin ? o.begin() : Promise.resolve('queued'); } }),
+    sandbox: (name) => ({ begin: (job) => { begun.push({ ...job, name }); return o.begin ? o.begin() : Promise.resolve('queued'); } }),
   };
   return { d, f, calls, comments, begun, given: () => given, runs: () => runs };
 }

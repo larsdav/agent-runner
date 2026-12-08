@@ -16,12 +16,12 @@ test('a token is for one repository with the scope asked for, and is kept until 
     return Promise.resolve(Response.json({ token: `t${asked.length}`, expires_at: '2026-12-03T13:00:00Z' }, { status: 201 }));
   }) as typeof fetch;
   assert.equal(await repoToken({ ...creds, f, now }, { installationId: 42, fullName: 'larsdav/home' }, 'sandbox'), 't1');
-  assert.deepEqual(asked[0].body, { repositories: ['home'], permissions: { contents: 'write' } });
-  assert.equal(asked[0].url, 'https://api.github.com/app/installations/42/access_tokens');
-  assert.match(asked[0].auth, /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
+  assert.deepEqual(asked[0]?.body, { repositories: ['home'], permissions: { contents: 'write' } });
+  assert.equal(asked[0]?.url, 'https://api.github.com/app/installations/42/access_tokens');
+  assert.match(asked[0]?.auth, /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
   assert.equal(await repoToken({ ...creds, f, now: now + 30 * 60_000 }, { installationId: 42, fullName: 'larsdav/home' }, 'sandbox'), 't1'); // kept
   assert.equal(await repoToken({ ...creds, f, now }, { installationId: 42, fullName: 'larsdav/home' }, 'worker'), 't2'); // another scope, another token
-  assert.deepEqual(asked[1].body.permissions, { contents: 'read', issues: 'write', pull_requests: 'write' });
+  assert.deepEqual(asked[1]?.body.permissions, { contents: 'read', issues: 'write', pull_requests: 'write' });
   assert.equal(await repoToken({ ...creds, f, now: now + 56 * 60_000 }, { installationId: 42, fullName: 'larsdav/home' }, 'sandbox'), 't3'); // too close to its end
   const refused = (() => Promise.resolve(new Response('{"message":"Bad credentials"}', { status: 401 }))) as typeof fetch;
   await assert.rejects(repoToken({ ...creds, f: refused, now }, { installationId: 42, fullName: 'larsdav/notes' }, 'sandbox'), (e: Error) => e.message === 'installation token: HTTP 401');

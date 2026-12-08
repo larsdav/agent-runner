@@ -63,6 +63,12 @@ export class AgentSandbox extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     const job = this.#job();
     if (!job || job.phase === 'done') return;
+    // an alarm that ran out of time is tried again by the runtime; a setup that keeps hanging is given up here, outside
+    // the catch below, so a failure while reporting it is the runtime's to retry and is never reported a second time
+    if (job.phase === 'queued' && Date.now() - job.queuedAt > SETUP_MS) {
+      await this.#end(job, say.failed('Setting up the sandbox took too long.', null));
+      return;
+    }
     try {
       await this.#step(job);
     } catch (e) {
@@ -77,11 +83,7 @@ export class AgentSandbox extends DurableObject<Env> {
 
   async #step(job: Job): Promise<void> {
     switch (job.phase) {
-      case 'queued':
-        // an alarm that ran out of time is tried again by the runtime; a setup that keeps hanging is given up here
-        if (Date.now() - job.queuedAt > SETUP_MS) await this.#end(job, say.failed('Setting up the sandbox took too long.', null));
-        else await this.#prepare(job);
-        return;
+      case 'queued': await this.#prepare(job); return;
       case 'running': await this.#watch(job); return;
       case 'pushing': await this.#watchPush(job); return;
       case 'done': return;
