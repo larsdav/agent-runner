@@ -26,7 +26,8 @@ reached through his AI Gateway with his own Anthropic key. `README.md` is the fu
 
 ## Rules
 
-- **Merging to `main` deploys** (Workers Builds). Never deploy, set secrets, or change the GitHub App yourself.
+- **Merging to `main` deploys** (Workers Builds). Never deploy, set secrets, or change the GitHub App yourself. The
+  Cloudflare MCP `execute` tool reaches production and the guard cannot see it: don't use it (Claude Code asks first here).
 - **The sandbox never holds a credential.** Tokens are added by `handleOutbound`, per request, only for what
   `src/egress.ts` allows: Anthropic through the gateway, this one repository's git, read-only package downloads. Nothing else is
   reachable. Keep it so; a change to either file comes with a test in `test/egress.test.ts` or `test/github.test.ts`.

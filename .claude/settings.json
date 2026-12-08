@@ -12,6 +12,7 @@
       "Bash(node --experimental-strip-types --test:*)"
     ],
     "ask": [
+      "mcp__Cloudflare__execute",
       "mcp__github__create_or_update_file",
       "mcp__github__push_files",
       "mcp__github__delete_file",
