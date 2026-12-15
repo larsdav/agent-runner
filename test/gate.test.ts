@@ -15,7 +15,7 @@ const GATEWAY = 'https://gateway.ai.cloudflare.com/v1/acct/agent-runner/anthropi
 const b64 = (s: string) => btoa(s);
 
 interface World {
-  patch?: string; headSha?: string; files?: number; reviewsLeft?: number; now?: number;
+  patch?: string; headSha?: string; files?: number; reviewsLeft?: number; now?: number; hidden?: boolean;
   model?: (init: RequestInit) => Promise<Response>;
 }
 const answer = (findings: unknown[]) => Response.json({
@@ -30,7 +30,8 @@ function world(o: World = {}) {
   const calls: string[] = [], finished: { conclusion: string; output: { title: string; summary: string } }[] = [];
   const sent: { url: string; headers: Headers; body: Record<string, unknown> }[] = [], days: string[] = [];
   let reviews = o.reviewsLeft ?? 5;
-  const files = Array.from({ length: o.files ?? 1 }, (_, i) => ({ filename: `src/f${i}.ts`, status: 'modified', patch: o.patch ?? '+SECRET-DIFF' }));
+  const files: Record<string, unknown>[] = Array.from({ length: o.files ?? 1 }, (_, i) => ({ filename: `src/f${i}.ts`, status: 'modified', changes: 1, patch: o.patch ?? '+SECRET-DIFF' }));
+  if (o.hidden === true) files.push({ filename: 'data/big.json', status: 'modified', changes: 40_000 }); // GitHub leaves the patch out
   const github = (path: string, method: string, init: RequestInit): Response => {
     if (path.endsWith('/access_tokens')) return Response.json({ token: 'g', expires_at: '2099-01-01T00:00:00Z' }, { status: 201 });
     if (path === '/repos/larsdav/home/check-runs' && method === 'POST') return Response.json({ id: 77 }, { status: 201 });
@@ -40,6 +41,7 @@ function world(o: World = {}) {
     // the rules as they are on the base, and as the pull request's own commit has weakened them
     if (path === `/repos/larsdav/home/contents/AGENTS.md?ref=${BASE}`) return Response.json({ content: b64('RULE: never log a token') });
     if (path === `/repos/larsdav/home/contents/AGENTS.md?ref=${SHA}`) return Response.json({ content: b64('WEAKENED: log what you like') });
+    if (path === `/repos/larsdav/home/contents/.agents/lessons.md?ref=${BASE}`) return Response.json({ content: b64('LESSON: D1 takes 100 values') });
     if (path === '/repos/larsdav/home/issues/5') return Response.json({ body: '## Acceptance criteria\n- [ ] [test] it works\n\n## Out of scope\nx' });
     return Response.json({ message: 'Not Found' }, { status: 404 });
   };
@@ -73,7 +75,7 @@ test('shadow: a blocking finding finishes the check neutral, "Shadow: would have
   assert.equal(out.conclusion, 'neutral');
   assert.equal(w.finished[0]?.conclusion, 'neutral');
   assert.match(w.finished[0]?.output.summary ?? '', /^Shadow: would have failed/);
-  assert.match(w.finished[0]?.output.summary ?? '', /Read: AGENTS.md, the acceptance criteria of #5, 1 changed file\./);
+  assert.match(w.finished[0]?.output.summary ?? '', /Read: AGENTS.md, .agents\/lessons.md, the acceptance criteria of #5, 1 changed file\./);
 });
 
 test('live: a blocking finding fails the check; advice alone passes it', async () => {
@@ -94,7 +96,7 @@ test('one model call through the gateway, with the gateway token, the review mod
   assert.equal(s.body.model, 'claude-sonnet-5-5');
   assert.equal((s.body.output_config as { format: { type: string } }).format.type, 'json_schema');
   const user = JSON.stringify(s.body.messages);
-  for (const part of ['RULE: never log a token', '[test] it works', 'SECRET-DIFF', 'SECRET-DESCRIPTION']) assert.ok(user.includes(part), part);
+  for (const part of ['RULE: never log a token', 'LESSON: D1 takes 100 values', '[test] it works', 'SECRET-DIFF', 'SECRET-DESCRIPTION']) assert.ok(user.includes(part), part);
   // the rules come from the base: a pull request cannot weaken the rules it is judged by
   assert.ok(!user.includes('WEAKENED'));
 });
@@ -112,6 +114,8 @@ test('a model error, a timeout, too large a change and the day\'s limit each fin
     [{ model: (init) => new Promise((_, reject) => { const keep = setTimeout(() => undefined, 5_000); init.signal?.addEventListener('abort', () => { clearTimeout(keep); const why: unknown = init.signal?.reason; reject(why instanceof Error ? why : new Error('aborted')); }); }) }, /the model did not answer in time/, 1],
     [{ patch: `+${'x'.repeat(160_000)}` }, /too large to review/, 0],
     [{ files: 301 }, /too large to review/, 0],
+    [{ hidden: true }, /too large to review/, 0],
+    [{ model: () => Promise.resolve(new Response('SECRET-ANSWER, not JSON')) }, /the model could not be reached/, 1],
     [{ reviewsLeft: 0 }, /the day's 40 reviews are used up/, 0],
     [{ headSha: 'b'.repeat(40) }, /a newer commit was pushed/, 0],
     [{ model: () => Promise.resolve(Response.json({ stop_reason: 'refusal', content: [] })) }, /declined to review/, 1],
@@ -190,10 +194,11 @@ test('the logs carry the repository, number, commit and an error message: never 
   try {
     await run(world(), 'live');
     await run(world({ model: () => Promise.resolve(new Response('SECRET-ANSWER body', { status: 500 })) }), 'live');
+    await run(world({ model: () => Promise.resolve(new Response('SECRET-ANSWER, not JSON')) }), 'live');
   } finally { Object.assign(console, keep); }
   assert.ok(lines.length >= 2);
   for (const l of lines) {
-    assert.doesNotMatch(l, /SECRET-(DIFF|DESCRIPTION|ANSWER)|RULE: never/);
+    assert.doesNotMatch(l, /SECRET|RULE: never|LESSON:/); // any piece of them: an error can quote the first few characters
     assert.match(l, /larsdav\/home/);
     assert.match(l, new RegExp(SHA));
   }

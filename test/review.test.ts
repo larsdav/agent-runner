@@ -1,7 +1,7 @@
 // The gate's review: what the model is shown, how its answer is read, and the check that comes of it in each mode.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildReview, checkFor, closedIssues, criteriaOf, MAX_CHANGES_BYTES, readVerdict, tooLarge, changesText, type Finding } from '../src/review.ts';
+import { buildReview, checkFor, closedIssues, criteriaOf, hiddenChanges, MAX_CHANGES_BYTES, readVerdict, tooLarge, changesText, type Finding } from '../src/review.ts';
 
 test('the issues a pull request closes, in order, at most five', () => {
   assert.deepEqual(closedIssues('Closes #5. Also fixes #7, resolves: #9 and closes #5 again'), [5, 7, 9]);
@@ -38,6 +38,9 @@ test('changes over the size limit are too large to send', () => {
   const big = changesText([{ filename: 'a.ts', status: 'modified', patch: 'x'.repeat(MAX_CHANGES_BYTES) }]);
   assert.equal(tooLarge(big), true);
   assert.equal(tooLarge(changesText([{ filename: 'a.ts', status: 'modified', patch: 'x' }])), false);
+  // a text file GitHub would not show (no patch, lines changed) is unseen; a binary or a plain rename (no lines) is not
+  assert.equal(hiddenChanges([{ filename: 'a.ts', status: 'modified', changes: 1, patch: 'x' }, { filename: 'big.json', status: 'modified', changes: 40_000 }]), true);
+  assert.equal(hiddenChanges([{ filename: 'logo.png', status: 'added', changes: 0 }, { filename: 'b.ts', status: 'renamed', changes: 0 }]), false);
 });
 
 const answer = (json: unknown, stop = 'end_turn') => ({

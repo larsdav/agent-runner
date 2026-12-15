@@ -4,13 +4,13 @@ import { sandboxName, type GateRequest } from './github.ts';
 import { gh, repoToken, type AppCreds, type Caller, type Io } from './githubapi.ts';
 import { field, text } from './json.ts';
 import { chicagoDay, type Kv } from './limits.ts';
-import { buildReview, changesText, checkFor, closedIssues, criteriaOf, readVerdict, REVIEW_SCHEMA, tooLarge, type ChangedFile, type CheckOutput, type Outcome, type ReviewInput } from './review.ts';
+import { buildReview, changesText, checkFor, closedIssues, criteriaOf, hiddenChanges, readVerdict, REVIEW_SCHEMA, tooLarge, type ChangedFile, type CheckOutput, type Outcome, type ReviewInput } from './review.ts';
 
 /** The check's name on GitHub: what branch protection and auto-merge see. */
 export const CHECK_NAME = 'gate';
 const MODEL_MS = 5 * 60_000; // inside an alarm's 15 minutes, with room for GitHub's calls and a retry
 const FILE_PAGES = 3; // 100 changed files a page; more than 300 is too large to review
-const GIVE_UP_AFTER = 3; // alarms that failed before the check could be finished
+const GIVE_UP_AFTER = 3; // alarms that failed before the check could be finished, five minutes apart
 const DONE_DAYS = 30;
 
 export interface GateDeps extends AppCreds, Io {
@@ -88,7 +88,10 @@ async function changedFiles(by: Caller, r: GateRequest): Promise<ChangedFile[] |
     const got = await gh<unknown>(by, { method: 'GET', path: `${repoPath(r)}/pulls/${r.number}/files?per_page=100&page=${page}` });
     const list = Array.isArray(got) ? got : [];
     if (page > FILE_PAGES && list.length > 0) return null;
-    for (const f of list) files.push({ filename: text(field(f, 'filename'), '?'), status: text(field(f, 'status'), '?'), patch: typeof field(f, 'patch') === 'string' ? text(field(f, 'patch'), '') : undefined });
+    for (const f of list) {
+      const patch = field(f, 'patch'), changes = Number(field(f, 'changes'));
+      files.push({ filename: text(field(f, 'filename'), '?'), status: text(field(f, 'status'), '?'), changes: Number.isFinite(changes) ? changes : 0, patch: typeof patch === 'string' ? patch : undefined });
+    }
     if (list.length < 100) break;
   }
   return files;
@@ -117,7 +120,7 @@ async function gather(by: Caller, r: GateRequest): Promise<{ input: ReviewInput;
   const base = text(field(field(pr, 'base'), 'sha'), '');
   if (!/^[0-9a-f]{40,64}$/.test(base)) return { why: "the pull request's base could not be read" };
   const files = await changedFiles(by, r);
-  if (files === null || tooLarge(changesText(files))) return { why: 'the changes are too large to review (over 150 KB or 300 files)' };
+  if (files === null || tooLarge(changesText(files)) || hiddenChanges(files)) return { why: 'the changes are too large to review (over 150 KB or 300 files, or a file too large for GitHub to show)' };
   const body = text(field(pr, 'body'), '');
   const agents = await fileAt(by, r, { path: 'AGENTS.md', ref: base }), lessons = await fileAt(by, r, { path: '.agents/lessons.md', ref: base });
   const crit = await criteria(by, r, body);
@@ -143,7 +146,8 @@ async function askModel(d: GateDeps, review: { system: string; user: string }): 
     }),
   });
   if (!res.ok) throw new Error(`model: HTTP ${res.status}`);
-  return res.json();
+  // a parse error's message quotes the start of the body, which is the model's text: never logged
+  try { return await res.json(); } catch { throw new Error('model: an answer that is not JSON'); }
 }
 
 const timedOut = (e: unknown) => e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError');

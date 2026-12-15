@@ -9,7 +9,8 @@ export const MAX_ISSUES = 5;
 const MAX_SUMMARY = 60_000; // GitHub takes 65535 characters in a check's summary
 const MAX_FINDING = 1_000;
 
-export interface ChangedFile { filename: string; status: string; patch?: string | undefined }
+/** A changed file as GitHub lists it: `changes` counts its changed lines, and `patch` is left out when it is too large. */
+export interface ChangedFile { filename: string; status: string; changes?: number; patch?: string | undefined }
 export interface ReviewInput {
   title: string; body: string; agents: string; lessons: string;
   criteria: { number: number; text: string }[]; files: ChangedFile[];
@@ -43,6 +44,8 @@ export const changesText = (files: ChangedFile[]) => files
   .map((f) => `--- ${f.filename} (${f.status})\n${f.patch ?? '(no text changes shown: a binary, renamed or very large file)'}`)
   .join('\n\n');
 export const tooLarge = (changes: string) => new TextEncoder().encode(changes).byteLength > MAX_CHANGES_BYTES;
+/** A text file whose changed lines GitHub left out of its patch (too large to show): the model could not see it. */
+export const hiddenChanges = (files: ChangedFile[]) => files.some((f) => f.patch === undefined && (f.changes ?? 0) > 0);
 
 const SYSTEM = `You review a pull request for its owner before it is merged. Merging deploys it.
 You are given the repository's written rules (AGENTS.md), the lessons its agents have learnt (.agents/lessons.md), the

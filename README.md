@@ -89,11 +89,12 @@ by writing to the model is get itself passed, which is what happens without a ga
 | `MAX_REVIEWS_PER_DAY` | 40 | Model calls a day (Chicago time), counted apart from `/agent` runs. Past it, the check is neutral: "the day's 40 reviews are used up". |
 
 **The gate never stops a merge for its own trouble.** A model error, no answer within 5 minutes, an answer it cannot
-read, changes over 150 KB or 300 files, a pull request it cannot read from GitHub, or the day's limit: each finishes
-the check as neutral, saying "not reviewed" and why, so look at that change yourself. Each commit is reviewed once:
+read, changes over 150 KB or 300 files (or a file too large for GitHub to show), a pull request it cannot read from
+GitHub, or the day's limit: each finishes the check as neutral, saying "not reviewed" and why, so look at that change
+yourself. Each commit is reviewed once:
 GitHub sending the same delivery again, or another event for the same commit, starts nothing new. A newer push gets
-its own review. If GitHub itself cannot be reached to open or finish the check, it is tried again a minute later, three
-attempts in all, without asking the model again once it has answered; after that a check can stay "in progress"
+its own review. If GitHub itself cannot be reached to open or finish the check, it is tried again five minutes later,
+three attempts in all, without asking the model again once it has answered; after that a check can stay "in progress"
 (push again, or merge by hand).
 
 Auto-merge (`.github/workflows/automerge.yml`) already waits for every check on the commit and counts neutral as

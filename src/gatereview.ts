@@ -6,7 +6,7 @@ import type { GateRequest } from './github.ts';
 import { markDone, missed, pendingJobs, queueReview, runGate, saveJob, type GateDeps } from './gate.ts';
 import { limits } from './limits.ts';
 
-const RETRY_MS = 60_000;
+const RETRY_MS = 5 * 60_000; // GitHub out for a few minutes should not leave a check in progress
 
 export class GateReview extends DurableObject<Env> {
   /** Queues a review of this commit, unless it was queued or reviewed here before. The alarm does the work. */
