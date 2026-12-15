@@ -183,8 +183,20 @@ Then the Worker's Settings, Variables and Secrets, add three **secrets**:
 | `GITHUB_APP_PRIVATE_KEY` | the whole `.pem` file from step 1, including the BEGIN and END lines |
 | `AI_GATEWAY_TOKEN` | the gateway token from step 2 |
 
-Until all three and `GITHUB_APP_ID` are set, the webhook answers 503 and nothing runs. Once they are, the App's page
-(Advanced, Recent deliveries) shows the ping answered "pong" when you redeliver it.
+**Let GitHub's webhook through Cloudflare Access.** Your `workers.dev` apps are behind Access (its login page), and
+GitHub cannot log in: every delivery would get a 302 to the login page and nothing would run. In Cloudflare Zero Trust,
+Access, Applications, add a **self-hosted** application for exactly
+`agent-runner.therealdavidlarsen.workers.dev/github/webhook`, with one policy: action **Bypass**, include **Everyone**
+(Cloudflare's documented way to make a webhook receiver public: Access, "Common policies", "Bypass a public endpoint").
+A more specific path takes precedence, so the rest of the address stays behind your login. This is safe because the
+Worker refuses any delivery without GitHub's signature made with your webhook secret (401).
+If instead Access protects the Worker itself (Workers & Pages, the Worker, **Access** tab: "protect this Worker" or
+"protect all Workers"), that covers every address and path of it, so use that tab's option to make this Worker public
+(Cloudflare's "Make a Worker public when all Workers are protected"). That is safe too: the Worker answers only `/`
+(its name) and the signed webhook, and 404 to anything else.
+
+Until all three secrets and `GITHUB_APP_ID` are set, the webhook answers 503 and nothing runs. Once they are, the App's
+page (Advanced, Recent deliveries) shows the ping answered "pong" when you redeliver it.
 
 ### 4. Branch protection
 
@@ -202,7 +214,8 @@ The Worker's logs (Workers & Pages, agent-runner, Logs) show `run.started` and `
 
 - **No 👀 and no reply**: the comment was ignored. Check the App's Recent deliveries: 202 `{"ignored": "..."}` says
   why (user or repository not allowed, an edited comment). 401 means the webhook secret differs; 503 means a secret
-  or `GITHUB_APP_ID` is missing.
+  or `GITHUB_APP_ID` is missing; 302 means Cloudflare Access sent it to its login page (Set up, step 3: the bypass
+  for `/github/webhook`).
 - **"The runner failed while setting up: git clone failed"**: the App is not installed on that repository.
 - **"API Error: 401" from the model**: the gateway token or the Anthropic provider key is wrong or missing.
 - **"The push was refused"**: usually `.agents/check.sh` failed in the pre-push hook, or the change touched
