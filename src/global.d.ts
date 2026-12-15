@@ -6,7 +6,7 @@ declare global {
   namespace Cloudflare {
     interface GlobalProps {
       mainModule: typeof Main;
-      durableNamespaces: 'AgentSandbox' | 'RunLedger';
+      durableNamespaces: 'AgentSandbox' | 'RunLedger' | 'GateReview';
     }
   }
 }

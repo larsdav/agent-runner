@@ -23,6 +23,9 @@ test('a token is for one repository with the scope asked for, and is kept until 
   assert.equal(await repoToken({ ...creds, f, now }, { installationId: 42, fullName: 'larsdav/home' }, 'worker'), 't2'); // another scope, another token
   assert.deepEqual(asked[1]?.body.permissions, { contents: 'read', issues: 'write', pull_requests: 'write' });
   assert.equal(await repoToken({ ...creds, f, now: now + 56 * 60_000 }, { installationId: 42, fullName: 'larsdav/home' }, 'sandbox'), 't3'); // too close to its end
+  assert.equal(await repoToken({ ...creds, f, now }, { installationId: 42, fullName: 'larsdav/home' }, 'gate'), 't4');
+  // the gate reads, and writes nothing but its own check
+  assert.deepEqual(asked[3]?.body, { repositories: ['home'], permissions: { contents: 'read', pull_requests: 'read', issues: 'read', checks: 'write' } });
   const refused = (() => Promise.resolve(new Response('{"message":"Bad credentials"}', { status: 401 }))) as typeof fetch;
   await assert.rejects(repoToken({ ...creds, f: refused, now }, { installationId: 42, fullName: 'larsdav/notes' }, 'sandbox'), (e: Error) => e.message === 'installation token: HTTP 401');
 });

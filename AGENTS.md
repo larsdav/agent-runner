@@ -16,8 +16,8 @@ reached through his AI Gateway with his own Anthropic key. `README.md` is the fu
 
 ## Layout
 
-- `src/index.ts`: the webhook (`POST /github/webhook`): signature and who may ask. `src/start.ts`: 👀, the pull request
-  check, the day's runs, then the run is queued in its branch's sandbox.
+- `src/index.ts`: the webhook (`POST /github/webhook`): signature and who may ask; pull request events go to the
+  gate. `src/start.ts`: 👀, the pull request check, the day's runs, then the run is queued in its branch's sandbox.
 - `src/sandbox.ts`: `AgentSandbox`, one per branch: the container, clone, Claude Code in the background, push, pull
   request, report. Driven by its alarm. Adapted from Cloudflare's coding-agent runner.
 - `src/outbound.ts`: every request from the container, handed to `handleOutbound` in `src/egress.ts`, which decides
@@ -26,6 +26,9 @@ reached through his AI Gateway with his own Anthropic key. `README.md` is the fu
   (prompt, outcome, every comment), `src/limits.ts` (limits and the ledger's rules), `src/ledger.ts` (`RunLedger`),
   `src/run.ts` (a run's record, and what is retried or reported when it fails), `src/json.ts` (reading outside JSON
   field by field). `src/global.d.ts` types `ctx.exports`.
+- The gate (README "The gate"): `src/gate.ts` (the queue, GitHub's calls, the one model call, the check),
+  `src/gatereview.ts` (`GateReview`, one Durable Object per pull request, run by its alarm), `src/review.ts` (pure:
+  the prompt, reading the answer, the check's result in shadow or live).
 - `Dockerfile`: the sandbox image. `wrangler.jsonc`: vars, bindings, the container.
 
 ## Rules
@@ -36,10 +39,11 @@ reached through his AI Gateway with his own Anthropic key. `README.md` is the fu
   `src/egress.ts` allows: Anthropic through the gateway, this one repository's git, read-only package downloads. Nothing else is
   reachable. Keep it so; a change to either file comes with a test in `test/egress.test.ts` or `test/github.test.ts`.
 - **Narrowest tokens:** the sandbox's is `contents: write` on one repository; the Worker's own adds issues and pull
-  requests. Pushes are allowed only to the run's branch (`agent/...`), checked on the push itself. The runner never
-  merges, never labels for automerge, and never touches a protected branch.
+  requests; the gate's reads code, pull requests and issues and writes only its check. Pushes are allowed only to the
+  run's branch (`agent/...`), checked on the push itself. The runner never merges, never labels for automerge, and
+  never touches a protected branch.
 - **Only listed people and repositories** (`ALLOWED_USERS`, `ALLOWED_REPOS`) start anything; any other comment gets no
-  reply at all. Spending limits (`MAX_RUNS_PER_DAY`, `RUN_MINUTES`, `MAX_USD_PER_RUN`) stay.
+  reply at all. Spending limits (`MAX_RUNS_PER_DAY`, `RUN_MINUTES`, `MAX_USD_PER_RUN`, `MAX_REVIEWS_PER_DAY`) stay.
 - Logs carry the sandbox name, phase and an error message only: never a token, the issue text or the agent's output.
 - `@cloudflare/sandbox` in `package.json` and the donor image tag in `Dockerfile` move together.
 - Logic goes in pure modules with a test; a behaviour change comes with a test that would have failed before it.

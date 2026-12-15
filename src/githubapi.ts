@@ -18,11 +18,13 @@ const headers = (auth: string) => ({
 
 /**
  * What a token may do. `sandbox`: read and push code, nothing else (the container's git, through src/outbound.ts).
- * `worker`: read code, write issues and pull requests (the runner's own comments and pull requests). Never both.
+ * `worker`: read code, write issues and pull requests (the runner's own comments and pull requests). `gate`: read code,
+ * pull requests and issues, and write its own check (src/gate.ts). Never more than one.
  */
 export const SCOPES = {
   sandbox: { contents: 'write' },
   worker: { contents: 'read', issues: 'write', pull_requests: 'write' },
+  gate: { contents: 'read', pull_requests: 'read', issues: 'read', checks: 'write' },
 } as const;
 export type Scope = keyof typeof SCOPES;
 

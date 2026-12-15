@@ -1,8 +1,8 @@
-// The webhook's signature, the /agent command and who may give it, the App's JWT, and what a push writes.
+// The webhook's signature, the /agent command and who may give it, the gate's pull request deliveries, the App's JWT, and what a push writes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, generateKeyPairSync, createVerify } from 'node:crypto';
-import { appJwt, branchFor, chooseBase, deployBranch, listOf, parseCommand, prBranch, pushAllowed, pushedRefs, readTrigger, safeBranch, sandboxName, verifySignature } from '../src/github.ts';
+import { appJwt, branchFor, chooseBase, deployBranch, listOf, parseCommand, prBranch, pushAllowed, pushedRefs, readGateRequest, readTrigger, safeBranch, sandboxName, verifySignature } from '../src/github.ts';
 
 const enc = new TextEncoder();
 
@@ -130,4 +130,31 @@ test('a push names the branches it writes before its pack; anything else is refu
   assert.equal(pushAllowed(push(pkt(`${sha('0')} ${sha('a')} refs/heads/agent/issue-7\0caps\n`), pkt(`${sha('a')} ${sha('b')} refs/heads/main\n`)), 'agent/issue-7'), false);
   assert.equal(pushAllowed(enc.encode('0000'), 'agent/issue-7'), true);
   assert.equal(pushAllowed(enc.encode('garbage'), 'agent/issue-7'), false);
+});
+
+// ---- the gate: which pull request deliveries ask for a review ----
+
+const prPayload = (over: Record<string, unknown> = {}, pr: Record<string, unknown> = {}) => ({
+  action: 'opened', installation: { id: 42 },
+  repository: { full_name: 'larsdav/home', name: 'home', owner: { login: 'larsdav' } },
+  pull_request: { number: 12, draft: false, head: { sha: 'a'.repeat(40), repo: { full_name: 'larsdav/home' } }, ...pr },
+  ...over,
+});
+
+test('the gate: a pull request opened, reopened, pushed to or made ready, on a listed repository, asks for a review', () => {
+  for (const action of ['opened', 'reopened', 'synchronize', 'ready_for_review']) {
+    assert.deepEqual(readGateRequest('pull_request', prPayload({ action }), allowed.repos),
+      { ok: true, request: { fullName: 'larsdav/home', number: 12, sha: 'a'.repeat(40), installationId: 42 } });
+  }
+  const why = (event: string | null, p: unknown) => { const r = readGateRequest(event, p, allowed.repos); return r.ok ? 'asked' : r.why; };
+  assert.equal(why('pull_request', prPayload({ action: 'closed' })), 'action closed');
+  assert.equal(why('pull_request', prPayload({ action: 'labeled' })), 'action labeled');
+  assert.equal(why('issue_comment', prPayload()), 'event issue_comment');
+  assert.equal(why('pull_request', prPayload({}, { draft: true })), 'draft');
+  assert.equal(why('pull_request', prPayload({}, { head: { sha: 'a'.repeat(40), repo: { full_name: 'someone/home' } } })), 'from a fork');
+  assert.equal(why('pull_request', prPayload({}, { head: { sha: 'a'.repeat(40), repo: null } })), 'from a fork'); // a deleted fork
+  assert.equal(why('pull_request', prPayload({ repository: { full_name: 'larsdav/other' } }, { head: { sha: 'a'.repeat(40), repo: { full_name: 'larsdav/other' } } })), 'repository not allowed');
+  assert.equal(why('pull_request', prPayload({}, { head: { sha: 'not-a-sha', repo: { full_name: 'larsdav/home' } } })), 'no commit');
+  assert.equal(why('pull_request', prPayload({ installation: {} })), 'no installation');
+  assert.equal(why('pull_request', { action: 'opened' }), 'not a pull request');
 });
