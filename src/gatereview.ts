@@ -22,7 +22,7 @@ export class GateReview extends DurableObject<Env> {
     for (const job of pendingJobs(kv)) {
       const r = job.request;
       try {
-        await runGate(d, job, (checkId) => { saveJob(kv, { ...job, checkId }); });
+        await runGate(d, job, (saved) => { saveJob(kv, saved); });
         markDone(kv, r.sha, Date.now());
       } catch (e) {
         // GitHub could not be reached to open or finish the check: logged by commit and error only

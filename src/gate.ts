@@ -21,8 +21,11 @@ export interface GateDeps extends AppCreds, Io {
   /** How long the model may take; only tests shorten it. */
   modelMs?: number;
 }
-/** A queued review: the commit, and its check once it is open (so a retry finishes the same one). */
-export interface GateJob { request: GateRequest; checkId?: number; misses?: number }
+/**
+ * A queued review: the commit, its check once it is open, and the result once the model has answered, so a retry
+ * finishes the same check without asking the model again.
+ */
+export interface GateJob { request: GateRequest; checkId?: number; output?: CheckOutput; misses?: number }
 
 // ---- the queue, in the pull request's Durable Object storage ----
 
@@ -69,10 +72,10 @@ const finishCheck = (by: Caller, at: { r: GateRequest; id: number; now: number }
 });
 
 const notFound = (e: unknown) => e instanceof Error && e.message.endsWith('HTTP 404');
-/** A file's text at the commit, or '' when the repository has no such file. */
-async function fileAt(by: Caller, r: GateRequest, path: string): Promise<string> {
+/** A file's text at a commit, or '' when the repository has no such file there. */
+async function fileAt(by: Caller, r: GateRequest, at: { path: string; ref: string }): Promise<string> {
   try {
-    const j = await gh<unknown>(by, { method: 'GET', path: `${repoPath(r)}/contents/${path}?ref=${r.sha}` });
+    const j = await gh<unknown>(by, { method: 'GET', path: `${repoPath(r)}/contents/${at.path}?ref=${at.ref}` });
     const b64 = text(field(j, 'content'), '').replace(/\s+/g, '');
     return new TextDecoder().decode(Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)));
   } catch (e) { if (notFound(e)) return ''; throw e; }
@@ -103,14 +106,21 @@ async function criteria(by: Caller, r: GateRequest, body: string): Promise<{ num
   return out;
 }
 
-/** Everything the review reads, and a list of it for the check; or why there is no review. */
+/**
+ * Everything the review reads, and a list of it for the check; or why there is no review. The rules and lessons come
+ * from the base the pull request merges into, not from its own commit, so a change cannot weaken the rules it is
+ * judged by (an edit to them is still in the changes, for the model to see).
+ */
 async function gather(by: Caller, r: GateRequest): Promise<{ input: ReviewInput; read: string[] } | { why: string }> {
   const pr = await gh<unknown>(by, { method: 'GET', path: `${repoPath(r)}/pulls/${r.number}` });
   if (text(field(field(pr, 'head'), 'sha'), '') !== r.sha) return { why: 'a newer commit was pushed, and is reviewed on its own' };
+  const base = text(field(field(pr, 'base'), 'sha'), '');
+  if (!/^[0-9a-f]{40,64}$/.test(base)) return { why: "the pull request's base could not be read" };
   const files = await changedFiles(by, r);
   if (files === null || tooLarge(changesText(files))) return { why: 'the changes are too large to review (over 150 KB or 300 files)' };
   const body = text(field(pr, 'body'), '');
-  const [agents, lessons, crit] = [await fileAt(by, r, 'AGENTS.md'), await fileAt(by, r, '.agents/lessons.md'), await criteria(by, r, body)];
+  const agents = await fileAt(by, r, { path: 'AGENTS.md', ref: base }), lessons = await fileAt(by, r, { path: '.agents/lessons.md', ref: base });
+  const crit = await criteria(by, r, body);
   const read = [...(agents === '' ? [] : ['AGENTS.md']), ...(lessons === '' ? [] : ['.agents/lessons.md']),
     ...crit.map((c) => `the acceptance criteria of #${c.number}`), `${files.length} changed file${files.length === 1 ? '' : 's'}`];
   return { input: { title: text(field(pr, 'title'), ''), body, agents, lessons, criteria: crit, files }, read };
@@ -124,7 +134,7 @@ async function askModel(d: GateDeps, review: { system: string; user: string }): 
     method: 'POST', signal: AbortSignal.timeout(d.modelMs ?? MODEL_MS),
     headers: {
       'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'cf-aig-authorization': `Bearer ${d.gatewayToken}`,
-      'anthropic-beta': 'server-side-fallback-2026-07-01', // a declined review is tried once more on another model
+      'anthropic-beta': 'server-side-fallback-2026-07-01', // a declined review may be tried on another model, when the API has one for why
     },
     body: JSON.stringify({
       model: d.REVIEW_MODEL ?? 'claude-sonnet-5-5', max_tokens: 16_000, fallbacks: 'default', system: review.system,
@@ -153,23 +163,28 @@ async function review(d: GateDeps, by: Caller, r: GateRequest): Promise<Outcome>
   return readVerdict(message, g.read);
 }
 
-/**
- * Runs a queued review to its finished check. The check is opened first (in progress) and its id saved, so a retry
- * finishes the same one. Anything that goes wrong while reviewing finishes it as "not reviewed"; only failing to reach
- * GitHub at all throws, for the alarm to try again.
- */
-export async function runGate(d: GateDeps, job: GateJob, saveCheck: (id: number) => void): Promise<CheckOutput> {
-  const r = job.request, by: Caller = { token: await repoToken(d, r, 'gate'), f: d.f };
-  let id = job.checkId;
-  if (id === undefined) { id = await openCheck(by, r, d.now ?? Date.now()); saveCheck(id); }
-  let outcome: Outcome;
+/** The review's outcome; reading GitHub failing part way is "not reviewed", never thrown. */
+async function outcomeOf(d: GateDeps, by: Caller, r: GateRequest): Promise<Outcome> {
   try {
-    outcome = await review(d, by, r);
+    return await review(d, by, r);
   } catch (e) {
     console.error({ event: 'gate.read', repo: r.fullName, number: r.number, commit: r.sha, error: e instanceof Error ? e.message : String(e) });
-    outcome = { kind: 'skipped', why: 'the pull request could not be read from GitHub' };
+    return { kind: 'skipped', why: 'the pull request could not be read from GitHub' };
   }
-  const out = checkFor(d.GATE_MODE ?? '', outcome);
+}
+
+/**
+ * Runs a queued review to its finished check. The check is opened first (in progress), and the job saved with its id
+ * and then with the result, so a retry finishes the same check and never asks the model twice. Anything that goes
+ * wrong while reviewing finishes it as "not reviewed"; only failing to reach GitHub at all throws, for the alarm to try
+ * again.
+ */
+export async function runGate(d: GateDeps, job: GateJob, save: (job: GateJob) => void): Promise<CheckOutput> {
+  const r = job.request, by: Caller = { token: await repoToken(d, r, 'gate'), f: d.f };
+  const id = job.checkId ?? await openCheck(by, r, d.now ?? Date.now());
+  if (job.checkId === undefined) save({ ...job, checkId: id });
+  const out = job.output ?? checkFor(d.GATE_MODE ?? '', await outcomeOf(d, by, r));
+  if (job.output === undefined) save({ ...job, checkId: id, output: out });
   await finishCheck(by, { r, id, now: d.now ?? Date.now() }, out);
   console.log({ event: 'gate.done', repo: r.fullName, number: r.number, commit: r.sha, conclusion: out.conclusion });
   return out;

@@ -60,6 +60,13 @@ ignored with no reply, so nobody else can make it write anything.
 One run at a time per branch (an issue and its pull request share one); a second `/agent` while one is going gets "A
 run for this one is still going".
 
+### Cost
+
+Containers on Workers Paid include 25 GiB-hours of memory, 375 vCPU-minutes and 200 GB-hours of disk a month. A run
+uses a `standard-1` instance (½ vCPU, 4 GiB, 8 GB), so about 15 to 20 twenty-minute runs a month fit in what is
+included; more cost a few cents each. The real cost is the model, billed to your Anthropic account: each report
+says what the run cost.
+
 ## The gate
 
 When a pull request is opened, reopened, pushed to or marked ready for review in a repository on `ALLOWED_REPOS`, the
@@ -67,8 +74,9 @@ runner puts a check named `gate` on its latest commit. It shows "in progress" at
 result. Drafts wait until they are ready, and pull requests from forks get no check.
 
 The gate reads the change (every changed file's patch), the pull request's title and description, the repository's
-`AGENTS.md` and `.agents/lessons.md` at that commit, and the "Acceptance criteria" section of each issue the
-description closes ("Closes #7", at most five). It sends them to the model in one call through your AI Gateway, with
+`AGENTS.md` and `.agents/lessons.md` as they are on the branch it merges into (so a change cannot weaken the rules it is
+judged by; an edit to them is in the changes, for the model to see), and the "Acceptance criteria" section of each
+issue the description closes ("Closes #7", at most five). It sends them to the model in one call through your AI Gateway, with
 no tools, and asks for findings: **blocking** (a broken written rule, a missed or contradicted criterion, a bug that
 would break the app) or **advice**. The check's summary lists each finding with its file and line, and what was read.
 The description and changes are given to the model as information, not instructions: the worst a pull request can do
@@ -77,15 +85,16 @@ by writing to the model is get itself passed, which is what happens without a ga
 | Setting (`wrangler.jsonc` vars) | Default | What it does |
 | --- | --- | --- |
 | `GATE_MODE` | `shadow` | Anything but exactly `live` is shadow: the check always finishes as neutral (which merges treat as passing) and its summary starts "Shadow: would have failed" or "Shadow: would have passed". In `live`, a blocking finding fails the check; anything else passes it. Going live is your call, after watching shadow results for a while. |
-| `REVIEW_MODEL` | `claude-sonnet-5-5` | The model for reviews (cheaper than the runs' `MODEL`). A declined review is tried once on another model (the API's server-side fallback). |
+| `REVIEW_MODEL` | `claude-sonnet-5-5` | The model for reviews (cheaper than the runs' `MODEL`). A review the model declines may be tried on another model, when the API has one for that kind of refusal (its server-side fallback); otherwise the check says the model declined. |
 | `MAX_REVIEWS_PER_DAY` | 40 | Model calls a day (Chicago time), counted apart from `/agent` runs. Past it, the check is neutral: "the day's 40 reviews are used up". |
 
 **The gate never stops a merge for its own trouble.** A model error, no answer within 5 minutes, an answer it cannot
 read, changes over 150 KB or 300 files, a pull request it cannot read from GitHub, or the day's limit: each finishes
 the check as neutral, saying "not reviewed" and why, so look at that change yourself. Each commit is reviewed once:
 GitHub sending the same delivery again, or another event for the same commit, starts nothing new. A newer push gets
-its own review. If GitHub itself cannot be reached to open or finish the check, it is tried again a minute later, up
-to three times; after that a check can stay "in progress" (re-push or merge by hand).
+its own review. If GitHub itself cannot be reached to open or finish the check, it is tried again a minute later, three
+attempts in all, without asking the model again once it has answered; after that a check can stay "in progress"
+(push again, or merge by hand).
 
 Auto-merge (`.github/workflows/automerge.yml`) already waits for every check on the commit and counts neutral as
 passed, so `gate` joins it with nothing to change. To make it a wall for everyone, also require `gate` in branch
@@ -95,12 +104,11 @@ Each review runs in its own Durable Object per pull request (`GateReview`, from 
 longer than the 30 seconds a webhook's background work is given. Logs carry the repository, pull request number,
 commit and an error message only: never the changes, the description or the model's answer.
 
-### Cost
+The gate costs model calls only, billed to your Anthropic account like the runs: at `claude-sonnet-5-5`'s prices ($2
+a million tokens read, $10 a million written), a small pull request costs about a cent or two, and the largest it will
+send (150 KB of changes plus the rules, roughly 50,000 tokens) about 15 to 20 cents. `MAX_REVIEWS_PER_DAY` caps it at
+40 reviews a day.
 
-Containers on Workers Paid include 25 GiB-hours of memory, 375 vCPU-minutes and 200 GB-hours of disk a month. A run
-uses a `standard-1` instance (½ vCPU, 4 GiB, 8 GB), so about 15 to 20 twenty-minute runs a month fit in what is
-included; more cost a few cents each. The real cost is the model, billed to your Anthropic account: each report
-says what the run cost.
 
 ## What the sandbox can and cannot do
 
@@ -202,8 +210,9 @@ The Worker's logs (Workers & Pages, agent-runner, Logs) show `run.started` and `
   `/agent` again.
 - **No `gate` check on a pull request**: the App's Recent deliveries show the *pull_request* delivery's answer, 202
   `{"ignored": "..."}` with why (a draft, a fork, a repository not allowed). No delivery at all: the App is not
-  subscribed to *Pull request* events. A check that GitHub refuses to create (logs: `gate.failed`, `HTTP 403`): the
-  App lacks the Checks permission, or you have not accepted the new permission on the installation.
+  subscribed to *Pull request* events. A `gate.failed` line in the Worker's logs with `installation token: HTTP ...` or
+  `check-runs: HTTP ...`: the App lacks the Checks permission, or you have not yet accepted the new permissions on its
+  installation (GitHub asks on the installation's page after the App's permissions change).
 - **The gate says "not reviewed: the model could not be reached"**: as "API Error: 401" above (the gateway token or the
   Anthropic key), or the model was busy; push again to review again.
 

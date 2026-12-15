@@ -8,14 +8,14 @@ import { forgetTokens } from '../src/githubapi.ts';
 import type { GateRequest } from '../src/github.ts';
 
 const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' }) as string;
-const SHA = 'a'.repeat(40);
+const SHA = 'a'.repeat(40), BASE = 'e'.repeat(40);
 const r: GateRequest = { fullName: 'larsdav/home', number: 12, sha: SHA, installationId: 42 };
 const NOW = Date.parse('2026-12-15T18:00:00Z');
 const GATEWAY = 'https://gateway.ai.cloudflare.com/v1/acct/agent-runner/anthropic';
 const b64 = (s: string) => btoa(s);
 
 interface World {
-  patch?: string; headSha?: string; files?: number; reviewsLeft?: number;
+  patch?: string; headSha?: string; files?: number; reviewsLeft?: number; now?: number;
   model?: (init: RequestInit) => Promise<Response>;
 }
 const answer = (findings: unknown[]) => Response.json({
@@ -28,16 +28,18 @@ const blocking = { file: 'src/a.ts', line: 3, blocking: true, text: 'SECRET-ANSW
 function world(o: World = {}) {
   forgetTokens();
   const calls: string[] = [], finished: { conclusion: string; output: { title: string; summary: string } }[] = [];
-  const sent: { url: string; headers: Headers; body: Record<string, unknown> }[] = [];
+  const sent: { url: string; headers: Headers; body: Record<string, unknown> }[] = [], days: string[] = [];
   let reviews = o.reviewsLeft ?? 5;
   const files = Array.from({ length: o.files ?? 1 }, (_, i) => ({ filename: `src/f${i}.ts`, status: 'modified', patch: o.patch ?? '+SECRET-DIFF' }));
   const github = (path: string, method: string, init: RequestInit): Response => {
     if (path.endsWith('/access_tokens')) return Response.json({ token: 'g', expires_at: '2099-01-01T00:00:00Z' }, { status: 201 });
     if (path === '/repos/larsdav/home/check-runs' && method === 'POST') return Response.json({ id: 77 }, { status: 201 });
     if (path === '/repos/larsdav/home/check-runs/77' && method === 'PATCH') { finished.push(JSON.parse(typeof init.body === 'string' ? init.body : 'null')); return Response.json({}); }
-    if (path === '/repos/larsdav/home/pulls/12') return Response.json({ title: 'A change', body: 'Closes #5. SECRET-DESCRIPTION', head: { sha: o.headSha ?? SHA } });
+    if (path === '/repos/larsdav/home/pulls/12') return Response.json({ title: 'A change', body: 'Closes #5. SECRET-DESCRIPTION', head: { sha: o.headSha ?? SHA }, base: { sha: BASE } });
     if (path === '/repos/larsdav/home/pulls/12/files') return Response.json(files.splice(0, 100));
-    if (path === '/repos/larsdav/home/contents/AGENTS.md') return Response.json({ content: b64('RULE: never log a token') });
+    // the rules as they are on the base, and as the pull request's own commit has weakened them
+    if (path === `/repos/larsdav/home/contents/AGENTS.md?ref=${BASE}`) return Response.json({ content: b64('RULE: never log a token') });
+    if (path === `/repos/larsdav/home/contents/AGENTS.md?ref=${SHA}`) return Response.json({ content: b64('WEAKENED: log what you like') });
     if (path === '/repos/larsdav/home/issues/5') return Response.json({ body: '## Acceptance criteria\n- [ ] [test] it works\n\n## Out of scope\nx' });
     return Response.json({ message: 'Not Found' }, { status: 404 });
   };
@@ -48,22 +50,25 @@ function world(o: World = {}) {
       sent.push({ url, headers: new Headers(init.headers), body: JSON.parse(typeof init.body === 'string' ? init.body : 'null') });
       return o.model ? o.model(init) : Promise.resolve(answer([blocking]));
     }
-    return Promise.resolve(github(u.pathname, method, init));
+    return Promise.resolve(github(u.pathname + (u.pathname.includes('/contents/') ? u.search : ''), method, init));
   }) as typeof fetch;
   const d = (mode: string): GateDeps => ({
-    GITHUB_APP_ID: '1', GITHUB_APP_PRIVATE_KEY: pem, GATE_MODE: mode, REVIEW_MODEL: 'claude-sonnet-5-5', f, now: NOW,
-    anthropic: GATEWAY, gatewayToken: 'gw-token', reviewsPerDay: 40, takeReview: () => (reviews > 0 ? (reviews--, true) : false),
+    GITHUB_APP_ID: '1', GITHUB_APP_PRIVATE_KEY: pem, GATE_MODE: mode, REVIEW_MODEL: 'claude-sonnet-5-5', f, now: o.now ?? NOW,
+    anthropic: GATEWAY, gatewayToken: 'gw-token', reviewsPerDay: 40,
+    takeReview: (day: string, max: number) => { days.push(`${day}/${max}`); return reviews > 0 ? (reviews--, true) : false; },
   });
-  return { d, calls, finished, sent, modelCalls: () => sent.length };
+  return { d, calls, finished, sent, days, modelCalls: () => sent.length };
 }
 
 const job = (): GateJob => ({ request: r });
-const run = (w: ReturnType<typeof world>, mode: string) => { const saved: number[] = []; return runGate(w.d(mode), job(), (id) => saved.push(id)).then((out) => ({ out, saved })); };
+const run = (w: ReturnType<typeof world>, mode: string) => { const saved: GateJob[] = []; return runGate(w.d(mode), job(), (j) => saved.push(j)).then((out) => ({ out, saved })); };
 
 test('shadow: a blocking finding finishes the check neutral, "Shadow: would have failed"', async () => {
   const w = world();
   const { out, saved } = await run(w, 'shadow');
-  assert.deepEqual(saved, [77]); // the check is opened (in progress) and its id kept before the review
+  assert.equal(saved[0]?.checkId, 77); // the check is opened (in progress) and its id kept before the review
+  assert.equal(saved[0]?.output, undefined);
+  assert.equal(saved[1]?.output?.conclusion, 'neutral'); // then the result, before the check is finished
   assert.ok(w.calls.indexOf('POST /repos/larsdav/home/check-runs') < w.calls.indexOf('POST /v1/acct/agent-runner/anthropic/v1/messages'));
   assert.equal(out.conclusion, 'neutral');
   assert.equal(w.finished[0]?.conclusion, 'neutral');
@@ -90,6 +95,14 @@ test('one model call through the gateway, with the gateway token, the review mod
   assert.equal((s.body.output_config as { format: { type: string } }).format.type, 'json_schema');
   const user = JSON.stringify(s.body.messages);
   for (const part of ['RULE: never log a token', '[test] it works', 'SECRET-DIFF', 'SECRET-DESCRIPTION']) assert.ok(user.includes(part), part);
+  // the rules come from the base: a pull request cannot weaken the rules it is judged by
+  assert.ok(!user.includes('WEAKENED'));
+});
+
+test('reviews count by Chicago\'s day, not UTC\'s', async () => {
+  const w = world({ now: Date.parse('2026-12-16T03:00:00Z') }); // 9 PM on the 15th in Chicago
+  await run(w, 'shadow');
+  assert.deepEqual(w.days, ['2026-12-15/40']);
 });
 
 test('a model error, a timeout, too large a change and the day\'s limit each finish neutral with the reason', async () => {
@@ -124,8 +137,12 @@ test('GitHub failing while reading finishes the check "not reviewed"; failing to
   await assert.rejects(runGate({ ...down.d('live'), f: noChecks }, job(), () => undefined), /check-runs: HTTP 503/);
   // a retry with the check already open finishes that one, and opens no second
   const again = world();
-  await runGate(again.d('live'), { request: r, checkId: 77 }, () => { throw new Error('not saved twice'); });
+  await runGate(again.d('live'), { request: r, checkId: 77 }, () => undefined);
   assert.ok(!again.calls.includes('POST /repos/larsdav/home/check-runs'));
+  // a retry after the model answered (finishing the check failed) asks the model nothing and finishes with that answer
+  const answered = world(), output = { conclusion: 'failure' as const, title: '1 blocking finding', summary: 'kept' };
+  assert.deepEqual(await runGate(answered.d('live'), { request: r, checkId: 77, output }, () => { throw new Error('nothing new to save'); }), output);
+  assert.deepEqual([answered.modelCalls(), answered.days, answered.finished[0]?.output.summary], [0, [], 'kept']);
 });
 
 /** A Durable Object's synchronous storage, in a Map. */
