@@ -1,11 +1,15 @@
 // The Worker: GitHub's webhook at POST /github/webhook. A signed "/agent ..." comment from an allowed person on an allowed
-// repository queues a run in its branch's sandbox (src/start.ts, src/sandbox.ts) and is answered at once; everything else is ignored.
+// repository queues a run in its branch's sandbox (src/start.ts, src/sandbox.ts); a pull request opened or pushed to on an
+// allowed repository queues the gate's review (src/gate.ts, src/gatereview.ts). Both are answered at once; everything
+// else is ignored.
 import type { Env } from './env.ts';
-import { listOf, readTrigger, verifySignature } from './github.ts';
+import { listOf, readGateRequest, readTrigger, verifySignature } from './github.ts';
+import { queueGate } from './gate.ts';
 import { start } from './start.ts';
 
 export { AgentSandbox } from './sandbox.ts';
 export { RunLedger } from './ledger.ts';
+export { GateReview } from './gatereview.ts';
 export { Outbound } from './outbound.ts';
 
 const BODY_MAX = 1024 * 1024; // GitHub sends at most 25 MB; a comment event is a few KB
@@ -29,6 +33,18 @@ async function signedBody(request: Request, env: Env): Promise<ArrayBuffer | Res
   return body;
 }
 
+/** A pull request delivery: the gate's review is queued in the pull request's Durable Object, or why not. */
+function gate(env: Env, ctx: ExecutionContext, d: { payload: unknown; delivery: string }): Response {
+  const { payload, delivery } = d;
+  const read = readGateRequest('pull_request', payload, listOf(env.ALLOWED_REPOS));
+  if (!read.ok) return Response.json({ ignored: read.why }, { status: 202 });
+  const r = read.request, deps = { ledger: env.LEDGER.getByName('ledger'), gate: (name: string) => env.GATE.getByName(name) };
+  ctx.waitUntil(queueGate(deps, r, delivery).catch((e: unknown) => {
+    console.error({ event: 'gate.queue', repo: r.fullName, number: r.number, commit: r.sha, error: e instanceof Error ? e.message : String(e) });
+  }));
+  return Response.json({ queued: true }, { status: 202 });
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const body = await signedBody(request, env);
@@ -37,6 +53,7 @@ export default {
     if (event === 'ping') return new Response('pong\n');
     let payload: unknown;
     try { payload = JSON.parse(new TextDecoder().decode(body)); } catch { return say('Bad JSON', 400); }
+    if (event === 'pull_request') return gate(env, ctx, { payload, delivery: request.headers.get('x-github-delivery') ?? '' });
     const read = readTrigger(event, payload, { repos: listOf(env.ALLOWED_REPOS), users: listOf(env.ALLOWED_USERS) });
     if (!read.ok) return Response.json({ ignored: read.why }, { status: 202 });
     const ledger = env.LEDGER.getByName('ledger');

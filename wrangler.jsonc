@@ -1,4 +1,5 @@
-// agent-runner: Claude Code on David's repositories, in a Cloudflare Container, started by an "/agent" comment.
+// agent-runner: Claude Code on David's repositories, in a Cloudflare Container, started by an "/agent" comment; and the
+// gate, a review of every pull request's latest commit, posted as a check.
 // Secrets (set by David in the dashboard, never here): GITHUB_APP_PRIVATE_KEY, GITHUB_WEBHOOK_SECRET, AI_GATEWAY_TOKEN.
 {
   "name": "agent-runner",
@@ -24,14 +25,20 @@
     // hosts the sandbox may download from (GET and HEAD only, no credentials)
     "PUBLIC_HOSTS": "registry.npmjs.org",
     "GIT_NAME": "agent-runner",
-    "GIT_EMAIL": "agent-runner@users.noreply.github.com"
+    "GIT_EMAIL": "agent-runner@users.noreply.github.com",
+    // the gate (README, "The gate"): anything but exactly "live" is shadow, where its check never fails; going live is
+    // David's call. One model call per commit, at most MAX_REVIEWS_PER_DAY a Chicago day.
+    "GATE_MODE": "shadow",
+    "REVIEW_MODEL": "claude-sonnet-5-5",
+    "MAX_REVIEWS_PER_DAY": "40"
   },
   // only for the AI Gateway's address (getUrl); no model runs on Workers AI
   "ai": { "binding": "AI" },
   "durable_objects": {
     "bindings": [
       { "name": "SANDBOX", "class_name": "AgentSandbox" },
-      { "name": "LEDGER", "class_name": "RunLedger" }
+      { "name": "LEDGER", "class_name": "RunLedger" },
+      { "name": "GATE", "class_name": "GateReview" }
     ]
   },
   "containers": [
@@ -43,7 +50,8 @@
   ],
   "exports": {
     "AgentSandbox": { "type": "durable-object", "storage": "sqlite" },
-    "RunLedger": { "type": "durable-object", "storage": "sqlite" }
+    "RunLedger": { "type": "durable-object", "storage": "sqlite" },
+    "GateReview": { "type": "durable-object", "storage": "sqlite" }
   },
   "observability": { "enabled": true }
 }

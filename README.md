@@ -4,6 +4,10 @@ Comment `/agent <what to do>` on an issue in one of your repositories. A Cloudfl
 runs Claude Code on the request (following the repository's `AGENTS.md` and `.agents/check.sh`), pushes a branch and
 opens a pull request. You review and merge; it never does.
 
+It also runs **the gate**: every pull request opened or pushed to in those repositories gets a check named `gate`, in
+which a model reads the change against the repository's rules and the acceptance criteria of the issue it closes
+(below, "The gate").
+
 It runs entirely in your Cloudflare account on the Workers Paid plan (Workers, Durable Objects, Containers), with the
 model reached through your AI Gateway using your own Anthropic key.
 
@@ -56,6 +60,41 @@ ignored with no reply, so nobody else can make it write anything.
 One run at a time per branch (an issue and its pull request share one); a second `/agent` while one is going gets "A
 run for this one is still going".
 
+## The gate
+
+When a pull request is opened, reopened, pushed to or marked ready for review in a repository on `ALLOWED_REPOS`, the
+runner puts a check named `gate` on its latest commit. It shows "in progress" at once; within a few minutes it shows a
+result. Drafts wait until they are ready, and pull requests from forks get no check.
+
+The gate reads the change (every changed file's patch), the pull request's title and description, the repository's
+`AGENTS.md` and `.agents/lessons.md` at that commit, and the "Acceptance criteria" section of each issue the
+description closes ("Closes #7", at most five). It sends them to the model in one call through your AI Gateway, with
+no tools, and asks for findings: **blocking** (a broken written rule, a missed or contradicted criterion, a bug that
+would break the app) or **advice**. The check's summary lists each finding with its file and line, and what was read.
+The description and changes are given to the model as information, not instructions: the worst a pull request can do
+by writing to the model is get itself passed, which is what happens without a gate.
+
+| Setting (`wrangler.jsonc` vars) | Default | What it does |
+| --- | --- | --- |
+| `GATE_MODE` | `shadow` | Anything but exactly `live` is shadow: the check always finishes as neutral (which merges treat as passing) and its summary starts "Shadow: would have failed" or "Shadow: would have passed". In `live`, a blocking finding fails the check; anything else passes it. Going live is your call, after watching shadow results for a while. |
+| `REVIEW_MODEL` | `claude-sonnet-5-5` | The model for reviews (cheaper than the runs' `MODEL`). A declined review is tried once on another model (the API's server-side fallback). |
+| `MAX_REVIEWS_PER_DAY` | 40 | Model calls a day (Chicago time), counted apart from `/agent` runs. Past it, the check is neutral: "the day's 40 reviews are used up". |
+
+**The gate never stops a merge for its own trouble.** A model error, no answer within 5 minutes, an answer it cannot
+read, changes over 150 KB or 300 files, a pull request it cannot read from GitHub, or the day's limit: each finishes
+the check as neutral, saying "not reviewed" and why, so look at that change yourself. Each commit is reviewed once:
+GitHub sending the same delivery again, or another event for the same commit, starts nothing new. A newer push gets
+its own review. If GitHub itself cannot be reached to open or finish the check, it is tried again a minute later, up
+to three times; after that a check can stay "in progress" (re-push or merge by hand).
+
+Auto-merge (`.github/workflows/automerge.yml`) already waits for every check on the commit and counts neutral as
+passed, so `gate` joins it with nothing to change. To make it a wall for everyone, also require `gate` in branch
+protection (Set up, step 4).
+
+Each review runs in its own Durable Object per pull request (`GateReview`, from its alarm), because a review can take
+longer than the 30 seconds a webhook's background work is given. Logs carry the repository, pull request number,
+commit and an error message only: never the changes, the description or the model's answer.
+
 ### Cost
 
 Containers on Workers Paid include 25 GiB-hours of memory, 375 vCPU-minutes and 200 GB-hours of disk a month. A run
@@ -100,9 +139,9 @@ GitHub, Settings, Developer settings, GitHub Apps, **New GitHub App**:
 - **Name**: anything unique, e.g. `larsdav-agent-runner`. **Homepage URL**: this repository's address.
 - **Webhook**: Active. **URL**: `https://agent-runner.therealdavidlarsen.workers.dev/github/webhook`.
   **Secret**: a long random string (e.g. `openssl rand -hex 32`); keep it for step 3.
-- **Repository permissions**: Contents *Read and write*, Issues *Read and write*, Pull requests *Read and write*
-  (Metadata *Read* is added by itself). Nothing else.
-- **Subscribe to events**: *Issue comment*.
+- **Repository permissions**: Contents *Read and write*, Issues *Read and write*, Pull requests *Read and write*,
+  Checks *Read and write* (for the gate) (Metadata *Read* is added by itself). Nothing else.
+- **Subscribe to events**: *Issue comment* and *Pull request* (for the gate).
 - **Where can this GitHub App be installed?** *Only on this account*.
 
 Create it, then on its page:
@@ -141,7 +180,8 @@ Until all three and `GITHUB_APP_ID` are set, the webhook answers 503 and nothing
 ### 4. Branch protection
 
 On each repository the runner works on, protect `main`: require a pull request and the `check` status before
-merging. The runner cannot push to `main` anyway (step "Pushes go only to the run's branch"), but this also covers
+merging. Once you trust the gate and have set `GATE_MODE` to `live`, you can require `gate` too (auto-merge waits for
+it either way). The runner cannot push to `main` anyway (step "Pushes go only to the run's branch"), but this also covers
 anything else.
 
 ### 5. Try it
@@ -160,13 +200,20 @@ The Worker's logs (Workers & Pages, agent-runner, Logs) show `run.started` and `
   `.github/workflows/`; the output is in the comment. Comment `/agent` again with what to fix; the branch carries on.
 - **"Pushed to `agent/issue-7`, but opening the pull request failed"**: open it from the branch on GitHub, or comment
   `/agent` again.
+- **No `gate` check on a pull request**: the App's Recent deliveries show the *pull_request* delivery's answer, 202
+  `{"ignored": "..."}` with why (a draft, a fork, a repository not allowed). No delivery at all: the App is not
+  subscribed to *Pull request* events. A check that GitHub refuses to create (logs: `gate.failed`, `HTTP 403`): the
+  App lacks the Checks permission, or you have not accepted the new permission on the installation.
+- **The gate says "not reviewed: the model could not be reached"**: as "API Error: 401" above (the gateway token or the
+  Anthropic key), or the model was busy; push again to review again.
 
 ## Develop
 
 `npm install`, then `.agents/check.sh` (tests, type check and lint: `npm run lint`, ESLint with `eslint.config.js`). The tests cover everything outside the Workers runtime:
 the webhook signature, the command and who may give it, the App's JWT, tokens, the egress rules and the credential
 each request leaves with (`handleOutbound` with a stub network), what a push may write, the ledger, what a request to
-work does before the sandbox (`start`), the prompt and the reports. The container and Durable Object only run on Cloudflare; `docker build .` checks the image builds.
+work does before the sandbox (`start`), the prompt and the reports, and the gate end to end against a stub GitHub and
+model (`test/gate.test.ts`, `test/review.test.ts`). The container and Durable Object only run on Cloudflare; `docker build .` checks the image builds.
 
 Built on Cloudflare's coding-agent runner (`cloudflare/sandbox-sdk`, `examples/coding-agents`), with the GitHub App,
 the push check, the run lifecycle and the reports added.

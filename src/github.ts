@@ -1,5 +1,5 @@
-// GitHub, as pure functions: the webhook's signature, the /agent command and who may give it, the App's sign-in token,
-// and which branch a push writes to. No network here; src/githubapi.ts makes the calls.
+// GitHub, as pure functions: the webhook's signature, the /agent command and who may give it, which pull requests the
+// gate reviews, the App's sign-in token, and which branch a push writes to. No network here; src/githubapi.ts makes the calls.
 import { field, isObj, text, type Obj } from './json.ts';
 
 const enc = new TextEncoder();
@@ -81,6 +81,39 @@ export function readTrigger(event: string | null, p: unknown, allowed: { repos: 
   if (!Number.isInteger(x.installationId) || x.installationId <= 0) return { ok: false, why: 'no installation' };
   if (x.issue.state !== 'open') return { ok: false, why: 'closed' };
   return { ok: true, trigger: triggerOf(x, task, user) };
+}
+
+// ---- the gate: a review of every pull request's latest commit ----
+
+/** A pull request commit to review: where it is and how to reach it as the App. */
+export interface GateRequest { fullName: string; number: number; sha: string; installationId: number }
+export type GateRead = { ok: true; request: GateRequest } | { ok: false; why: string };
+const GATE_ACTIONS = ['opened', 'reopened', 'synchronize', 'ready_for_review'];
+
+/**
+ * Whether a delivery asks for a review: a pull request opened, reopened, pushed to or marked ready, on a repository on
+ * the list, from a branch of that repository. Drafts wait until they are ready; forks get no check (their code is
+ * anyone's, and the App is not installed on them).
+ */
+export function readGateRequest(event: string | null, p: unknown, repos: string[]): GateRead {
+  const x = pullOf(event, p);
+  if (typeof x === 'string') return { ok: false, why: x };
+  const head = field(x.pr, 'head');
+  if (text(field(field(head, 'repo'), 'full_name'), '').toLowerCase() !== x.fullName.toLowerCase()) return { ok: false, why: 'from a fork' };
+  if (!repos.includes(x.fullName.toLowerCase())) return { ok: false, why: 'repository not allowed' };
+  const sha = text(field(head, 'sha'), ''), installationId = Number(field(field(p, 'installation'), 'id'));
+  if (!/^[0-9a-f]{40,64}$/.test(sha)) return { ok: false, why: 'no commit' };
+  if (!Number.isInteger(installationId) || installationId <= 0) return { ok: false, why: 'no installation' };
+  return { ok: true, request: { fullName: x.fullName, number: Number(x.pr.number), sha, installationId } };
+}
+
+/** The pull request and repository of a delivery the gate acts on, or why it is not one. */
+function pullOf(event: string | null, p: unknown): { pr: Obj; fullName: string } | string {
+  if (event !== 'pull_request') return `event ${String(event)}`;
+  const action = field(p, 'action'), pr = field(p, 'pull_request'), fullName = text(field(field(p, 'repository'), 'full_name'), '');
+  if (!isObj(pr) || fullName === '') return 'not a pull request';
+  if (typeof action !== 'string' || !GATE_ACTIONS.includes(action)) return `action ${String(action)}`;
+  return pr.draft === true ? 'draft' : { pr, fullName };
 }
 
 /** The branch the runner works on for an issue. Its own pull requests' branches start with this prefix. */
