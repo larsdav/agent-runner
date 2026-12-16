@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Factory commit-msg hook: refuses a commit message that names an AI model ("Claude Opus 5", "Sonnet 4.5", "GPT-5",
-# "Grok 4", "Gemini 2.5", "claude-opus-5-5", a Co-Authored-By trailer naming one). The owner's rule: an AI model's
-# name never goes into a commit. The words alone are fine: "Claude", "Claude Code", a Claude-Session: link, "Grok",
-# "Gemini", "opus" inside another word. A person who means it can use `git commit --no-verify`.
+# Factory commit-msg hook: refuses a commit message that names an AI model ("Opus 5", "Sonnet 4.5", "GPT-5", "Grok 4",
+# "Gemini 2.5", a family after the word Claude, a model id, a Co-Authored-By trailer naming one). The owner's rule: an
+# AI model's name never goes into a commit. The words alone are fine: "Claude", "Claude Code", a Claude-Session: link,
+# "Grok", "Gemini", "opus" inside another word. A person who means it can use `git commit --no-verify`.
 set -uo pipefail
 # The repo's own hook in .git/hooks keeps running (core.hooksPath would otherwise switch it off), after this check.
 own="$(git rev-parse --git-common-dir)/hooks/commit-msg"
